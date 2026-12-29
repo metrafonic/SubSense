@@ -529,9 +529,15 @@ html{-webkit-text-size-adjust:100%}
   .s-foot .s-recover{flex:1 1 100%;max-width:none;order:3}
   .s-foot-r{margin-left:0;flex:1 1 100%;justify-content:flex-start;order:4}
   .nd-subhead{align-items:flex-start}
-  .nrow{flex-wrap:wrap;gap:6px 10px;padding:12px}
-  .nr-name{max-width:100%;flex:1 1 55%}
-  .nr-sum{flex:1 1 100%;order:5;white-space:normal}
+  /* stacked card: [● name …… toggle] / [value] / [path · heard …… Request] */
+  .nrow{flex-wrap:wrap;gap:8px 10px;padding:13px 14px}
+  .nrow .dot{order:1}
+  .nr-name{max-width:none;flex:1 1 auto;order:2}
+  .nrow .subsw{order:3;margin-left:auto}
+  .nr-sum{flex:1 1 100%;order:4;white-space:normal;font-size:14px;color:var(--muted)}
+  .nrow .pchip{order:5}
+  .nr-heard{order:6}
+  .nrow .btn{order:7;margin-left:auto}
   .nr-chev{display:none}
   .quiet .poll-btn{margin-left:0}
   .evrow{grid-template-columns:1fr;gap:2px}
