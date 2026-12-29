@@ -216,7 +216,12 @@ const TIPS={
   loc:"Mesh GPS is encoded to ~11 m — fine for tracking, not for survey work.",
   path:"last-known path, not live reachability",
   alt:"GPS altitude drifts by tens of metres; treat it as a rough hint.",
-  radio:"the mesh carries no per-push signal; this is companion-level, not per-sensor"};
+  radio:"the mesh carries no per-push signal; this is companion-level, not per-sensor",
+  trig:"A change threshold (min_delta), not a filter — the change that makes the node push. Every push carries the node's full telemetry regardless.",
+  budget:"The change thresholds (min_deltas) are capped at 14 bytes. A GPS/location threshold costs 11 B, so it pairs with one small reading.",
+  region:"The flood scope (region). Pushes flood to every node in it — pick the smallest scope that still reaches your companion to keep mesh airtime down.",
+  window:"How long SubSense keeps the telemetry subscription alive before it auto-stops. Each subscription lasts at most ~18 h (the node's timeout), so longer windows chain renewals.",
+  lease:"The renewal interval: how often SubSense re-subscribes. Shorter = more renewals and airtime, a shorter blind-spot if the node drops; one at least as long as the window needs none. Capped to the window."};
 const tip=t=>`<i class="tipi" title="${esc(t)}" aria-label="${esc(t)}">i</i>`;
 const hhmm=t=>new Date(t*1000).toTimeString().slice(0,5);
 function leaseOf(s){
@@ -278,14 +283,6 @@ function locProv(s){
   return chip+path;
 }
 const altChip=()=>`<span class="pchip warn" title="${esc(TIPS.alt)}">low-confidence</span>`;
-function noiseHint(w){
-  if(w.type_key!=='location') return '';
-  const th=+w.threshold, bad=isFinite(th)&&th<25, pos=Math.max(0,Math.min(100,(isFinite(th)?th:0)/50*100));
-  return `<div class="thr"><div class="thr-scale"><div class="thr-bar"><div class="thr-noise"></div></div><div class="thr-handle ${bad?'bad':''}" style="left:${pos.toFixed(1)}%"></div></div>
-    <div class="thr-ax"><span style="left:0">0 m</span><span style="left:50%">25 m</span><span style="left:100%">50 m</span></div>
-    <div class="thr-hint ${bad?'bad':''}">${bad?'Below ~25 m, GPS jitter alone triggers pushes (shaded zone).':'Distance the node must move before it pushes. Mesh GPS jitters ~25 m, so go above that for a stationary tracker.'}</div></div>`;
-}
-
 // ---------------- console ---------------- //
 function vConsole(v){
   const c=S.status.companion||{}, m=S.status.mqtt||{}, r=S.status.radio, sensors=S.status.sensors||[];
@@ -718,13 +715,17 @@ async function removeSensor(pub){ if(!confirm("Remove this node and its Home Ass
 const WIN_OPTS=[["indef","Until I stop it",null],["1","1 hour",1],["6","6 hours",6],["12","12 hours",12],["24","1 day",24],["72","3 days",72],["168","7 days",168],["custom","Custom…",null]];
 function SF(k){ return k==="ADD"?ADD:(k==="DEF"?DEF:RES); }
 const LEASE_MIN=10, LEASE_MAX=1092;
+const LEASE_PRESETS=[10,15,30,60,120,240,480,720,1092];
+const leaseLbl=m=>m>=60?Math.round(m/60)+" h":m+" min";
 function winHours(o){ if(o.win==="indef") return null; if(o.win==="custom"){ const h=Number(o.customH); return h>0?h:null; }
   const w=WIN_OPTS.find(x=>x[0]===o.win); return w&&w[2]?w[2]:null; }
-// The lease can NEVER exceed the tracking window. leaseCap is that ceiling (indefinite -> the max);
-// it's the slider's max, and the lease is clamped to it on open, on window change, and on drag.
+// The renewal interval can NEVER exceed the tracking window. leaseCap is that ceiling (indefinite -> the max);
+// the dropdown only offers presets <= it, and the value is snapped to one on open, on window change, and on pick.
 function leaseCap(o){ const h=winHours(o); return h==null?LEASE_MAX:Math.max(LEASE_MIN,Math.min(LEASE_MAX,Math.round(h*60))); }
-function sfAuto(o){ if(o.leaseTouched) return; o.leaseMin=leaseCap(o); }   // auto-size to the window when untouched
-function sfClampLease(o){ o.leaseMin=Math.max(LEASE_MIN,Math.min(Math.round(Number(o.leaseMin)||LEASE_MIN),leaseCap(o))); }
+function leasePresets(o){ const c=leaseCap(o), l=LEASE_PRESETS.filter(m=>m<=c); return l.length?l:[LEASE_MIN]; }
+function sfAuto(o){ if(o.leaseTouched) return; const l=leasePresets(o); o.leaseMin=l[l.length-1]; }   // auto = largest preset that fits the window
+function sfClampLease(o){ const l=leasePresets(o), v=Number(o.leaseMin)||LEASE_MIN; let b=l[0];
+  for(const m of l) if(Math.abs(m-v)<Math.abs(b-v)) b=m; o.leaseMin=b; }   // nearest preset <= cap (ties -> shorter)
 function winFromHours(o,h){ if(h==null||!(h>0)){ o.win="indef"; o.customH=""; return; }
   const m=WIN_OPTS.find(w=>w[2]&&Math.abs(w[2]-h)<0.01); o.win=m?m[0]:"custom"; o.customH=Math.round(h*10)/10; }
 const clampLease=m=>Math.max(LEASE_MIN,Math.min(LEASE_MAX,Math.round(m)));
@@ -752,27 +753,51 @@ function sfVals(o){   // -> {err, region, duration_secs, track_until, hours}
   else if(o.win!=="indef"){ const w=WIN_OPTS.find(x=>x[0]===o.win); if(w&&w[2]) track_until=Math.floor(Date.now()/1000)+w[2]*3600; }
   return { err, region, duration_secs:Math.round(lm*60), track_until, hours:winHours(o) }; }
 function sfErrText(o){ const v=sfVals(o); return v.err==="Region is required."?"":v.err; }
-function leaseText(m){ m=Number(m); return `every ${m} min (${(m/60).toFixed(1)} h)`; }
+function winText(h){ if(h==null) return "ongoing"; if(h<1) return Math.round(h*60)+" min";
+  if(h<24) return (+h.toFixed(1))+(h===1?" hour":" hours"); const d=h/24; return (+d.toFixed(1))+(d===1?" day":" days"); }
 function sfSet(k,f,val){ const o=SF(k); o[f]=val; if(f==="customH"){ sfAuto(o); sfClampLease(o); } sfSync(k); }
-function sfLease(k,val){ const o=SF(k); o.leaseMin=Math.min(Number(val),leaseCap(o)); o.leaseTouched=true; sfSync(k); }
-function sfSync(k){ const o=SF(k), v=sfVals(o), ok=$("#sf_ok"), e=$("#sf_err"), sl=$("#sf_lease"), ro=$("#sf_leaseout");
-  if(sl&&Number(sl.value)!==Number(o.leaseMin)) sl.value=o.leaseMin; if(ro) ro.textContent=leaseText(o.leaseMin);
-  if(ok) ok.disabled=!!v.err; if(e){ const m=sfErrText(o); e.textContent=m; e.classList.toggle("hide",!m); } }
+function sfLease(k,val){ const o=SF(k); o.leaseMin=Number(val); sfClampLease(o); o.leaseTouched=true; rerender(k); }
+function sfPickRegion(k,r){ const o=SF(k); o.region=r; const i=$("#sf_region"); if(i) i.value=r; sfSync(k); }
+function leaseOpts(o){ return leasePresets(o).map(m=>`<option value="${m}" ${m===Number(o.leaseMin)?'selected':''}>every ${leaseLbl(m)}</option>`).join(""); }
+// Renewal timeline: a bar for the tracking window, tick marks (↻) at each renewal; indefinite = repeating, fading ticks.
+function tlHtml(o){ const lease=Number(o.leaseMin), h=winHours(o), w=h==null?null:Math.round(h*60), indef=w==null;
+  const span=indef?lease*6:w, none=!indef&&lease>=w; let n=Math.max(1,Math.min(Math.round(span/lease),48)), ticks="";
+  if(!none) for(let i=1;i<=n;i++){ const pos=i*lease/span*100; if(pos>100.5) break;
+    ticks+=`<div class="tick" style="left:${Math.min(100,pos).toFixed(2)}%;opacity:${indef?Math.max(.25,1-i/(n+1)).toFixed(2):.9}">${(n<=8||i===n)?'<span class="lab">↻</span>':''}</div>`; }
+  const wt=winText(h), every=`every ${leaseLbl(lease)}`;
+  const cap=indef?`Tracks <b>until you stop it</b>, re-subscribing <b>${every}</b>.`
+    :none?`One subscription covers the whole <b>${esc(wt)}</b> — <b>no renewal needed</b>.`
+    :`Renews <b>${every}</b> for <b>${esc(wt)}</b> (${n} renewal${n===1?"":"s"}), then auto-stops.`;
+  return `<div class="tl-top"><b>now</b><b>${indef?'until you stop it':'stops in '+esc(wt)}</b></div>
+   <div class="track" aria-hidden="true"><div class="rail${indef?' indef':''}"><div class="fill"></div></div><div class="tick start" style="left:0"></div>${ticks}</div>
+   <div class="cap" aria-live="polite"><span class="dot"></span><span>${cap}</span></div>`; }
+function sfSync(k){ const o=SF(k), v=sfVals(o), ok=$("#sf_ok"), e=$("#sf_err"), ls=$("#sf_lease"), tl=$("#sf_tl");
+  if(ls){ ls.innerHTML=leaseOpts(o); } if(tl) tl.innerHTML=tlHtml(o);
+  document.querySelectorAll("#sf_chips .rchip").forEach(c=>{ const on=c.dataset.r===v.region; c.classList.toggle("on",on); c.setAttribute("aria-pressed",on?"true":"false"); });
+  if(ok) ok.disabled=!!v.err||(!!o.watches&&trigUsed(o)>BUDGET); if(e){ const m=sfErrText(o); e.textContent=m; e.classList.toggle("hide",!m); } }
 function sfWin(k,val){ const o=SF(k); o.win=val; sfAuto(o); sfClampLease(o); rerender(k); setTimeout(()=>{ const c=$("#sf_custom"); if(val==="custom"&&c) c.focus(); },0); }
 function rerender(k){ ({ADD:renderAdd,RES:renderRes,DEF:renderDefCard})[k](); }
-function sfHtml(k){ const o=SF(k), regs=sfRegions(), m=sfErrText(o), isDef=k==="DEF";
-  return `<div class="step"><label for="sf_region">${isDef?'Default region (flood scope)':'Region (flood scope)'} ${isDef?'':'<span class="req">required</span>'}</label></div>
-   <input class="inpsm" id="sf_region" list="sf_regions" ${isDef?'':'required'} placeholder="e.g. eu-west" autocomplete="off" value="${esc(o.region||'')}" oninput="sfSet('${cls(k)}','region',this.value)">
-   <datalist id="sf_regions">${regs.map(r=>`<option value="${esc(r)}">`).join("")}</datalist>
-   <div class="note">Pushes flood to every node in this region — pick the smallest region that still reaches your companion to keep mesh airtime down.</div>
-   <div class="step"><label for="sf_win">${isDef?'Default tracking window':'Tracking window'}</label></div>
-   <div class="sfrow"><select class="inpsm" id="sf_win" onchange="sfWin('${cls(k)}',this.value)">${WIN_OPTS.map(w=>`<option value="${esc(w[0])}" ${o.win===w[0]?'selected':''}>${esc(w[1])}</option>`).join("")}</select>
-   ${o.win==='custom'?`<input class="inpsm sfnum" id="sf_custom" type="number" min="0.1" step="any" inputmode="decimal" aria-label="Custom window in hours" value="${esc(o.customH)}" oninput="sfSet('${cls(k)}','customH',this.value)"><span class="sfu">hours</span>`:''}</div>
-   <div class="note">Auto-stop after this; renewals keep it alive until then. One lease caps at ~18 h, so longer windows are chained renewals.</div>
-   <div class="step"><label for="sf_lease">${isDef?'Default renewal / lease length':'Renewal / lease length'}</label></div>
-   <div class="sfrow"><input class="sfrange" id="sf_lease" type="range" min="${LEASE_MIN}" max="${leaseCap(o)}" step="1" value="${esc(o.leaseMin)}" oninput="sfLease('${cls(k)}',this.value)"><output class="sfout" id="sf_leaseout" for="sf_lease">${esc(leaseText(o.leaseMin))}</output></div>
-   <div class="note">Sized to the tracking window by default; drag to override. Longer = less airtime but a longer blind-spot if the node drops. A lease as long as a short window means no renewal is needed.</div>
-   <div class="err ${m?'':'hide'}" id="sf_err" role="alert">${esc(m)}</div>`; }
+const SECI={trig:'<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>',reg:'<circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="8" opacity=".55"/>',dur:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'};
+const secIcon=n=>`<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">${SECI[n]}</svg>`;
+// ⓘ help: hover shows the native title; click/tap/Enter toggles an inline note (works on touch)
+const mtip=t=>`<button type="button" class="tipi mt" data-t="${esc(t)}" title="${esc(t)}" aria-label="Help: ${esc(t)}" onclick="tipToggle(this)">i</button>`;
+function tipToggle(b){ const sec=b.closest(".sec"); if(!sec) return; const t=b.dataset.t; let box=sec.querySelector(".tipbox");
+  if(box&&box.textContent===t){ box.remove(); return; }
+  if(!box){ box=document.createElement("div"); box.className="tipbox"; box.setAttribute("role","note"); sec.querySelector(".slbl").after(box); }
+  box.textContent=t; }
+function sfHtml(k){ const o=SF(k), m=sfErrText(o), isDef=k==="DEF", K=cls(k), v=sfVals(o);
+  const regs=sfRegions(); const dr=S.defaults&&S.defaults.default_region; if(dr&&!regs.includes(dr)) regs.push(dr);
+  return `<div class="sec"><div class="slbl">${secIcon('reg')}<label for="sf_region">${isDef?'Default flood scope (region)':'Flood scope (region)'}</label>${isDef?'':'<span class="req">required</span>'}${mtip(TIPS.region)}</div>
+   <input class="inpsm rin" id="sf_region" ${isDef?'':'required'} placeholder="e.g. eu-west" autocomplete="off" autocapitalize="none" spellcheck="false" value="${esc(o.region||'')}" oninput="sfSet('${K}','region',this.value)">
+   ${regs.length?`<div class="chips" id="sf_chips" role="group" aria-label="Known regions">${regs.map(r=>`<button type="button" class="rchip${r===v.region?' on':''}" data-r="${esc(r)}" aria-pressed="${r===v.region}" onclick="sfPickRegion('${K}',this.dataset.r)">${esc(r)}</button>`).join("")}</div>`:''}</div>
+  <div class="sec dur"><div class="slbl">${secIcon('dur')}${isDef?'Default tracking':'How long to track'}${mtip(TIPS.window+' '+TIPS.lease)}</div>
+   <div class="sent"><label for="sf_win">Track for</label>
+    <span class="selw"><select id="sf_win" onchange="sfWin('${K}',this.value)">${WIN_OPTS.map(w=>`<option value="${esc(w[0])}" ${o.win===w[0]?'selected':''}>${esc(w[1])}</option>`).join("")}</select></span>
+    ${o.win==='custom'?`<span class="pill"><input id="sf_custom" type="number" min="0.1" step="any" inputmode="decimal" aria-label="Custom window in hours" value="${esc(o.customH)}" oninput="sfSet('${K}','customH',this.value)"><span class="u">hours</span></span>`:''}
+    <span class="sg"><label for="sf_lease">renewing</label>
+    <span class="selw g"><select id="sf_lease" aria-label="Renewal interval" onchange="sfLease('${K}',this.value)">${leaseOpts(o)}</select></span></span></div>
+   <div class="tl" id="sf_tl">${tlHtml(o)}</div>
+   <div class="err ${m?'':'hide'}" id="sf_err" role="alert">${esc(m)}</div></div>`; }
 
 // ---------------- tracking defaults (Settings page) ---------------- //
 let DEF = { region:'', leaseMin:60, win:'indef', customH:'', leaseTouched:false, fresh:false, err:'' };
@@ -790,22 +815,27 @@ async function saveDefaults(btn){ const v=sfVals(DEF); if(v.err) return; const d
 // ---------------- shared push-trigger editor (Add + Turn on + Edit) ---------------- //
 const BUDGET=14;
 function trigUsed(o){ return o.watches.reduce((a,w)=>{const t=S.types.find(x=>x.key===w.type_key);return a+(t?t.bytes:0);},0); }
-function trigRow(k,w,i){ const t=S.types.find(x=>x.key===w.type_key)||{}, K=cls(k);
-  return `<div class="wrow"><span class="wn">${esc(readingLabel(w.type_key))}</span><span class="wt">${w.type_key==='location'?'moved ≥':'Δ ≥'}</span><input class="inpsm" aria-label="${esc(readingLabel(w.type_key))} threshold" value="${esc(w.threshold)}" onchange="trigSet('${K}',${i},this.value)"><span class="wto">to ${t.platform==='device_tracker'?'device_tracker':(t.platform||'sensor')} <span class="bz">${t.bytes||0} B</span> <button type="button" class="x" aria-label="Remove trigger" onclick="trigDel('${K}',${i})">✕</button></span></div>${noiseHint(w)}`; }
+const LOCP=[10,25,50,100,200,500,1000], LOCCUST={};
+const locLbl=m=>m>=1000?(m/1000)+' km':m+' m';
+const UNITS={temperature:'°C',voltage:'V',humidity:'%',pressure:'hPa'};
+function locCtl(K,i,w){ const th=+w.threshold, preset=LOCP.includes(th), cust=!!LOCCUST[K+i]||!preset;
+  return `<span class="pill"><select aria-label="Movement distance" onchange="locPick('${K}',${i},this.value)">${LOCP.map(m=>`<option value="${m}" ${!cust&&th===m?'selected':''}>${locLbl(m)}</option>`).join("")}<option value="custom" ${cust?'selected':''}>Custom…</option></select>${cust?`<input class="cm" type="number" min="1" max="4294967" step="1" inputmode="numeric" aria-label="Custom distance in metres" value="${esc(isFinite(th)?th:'')}" onchange="trigSet('${K}',${i},this.value)"><span class="u">m</span>`:''}</span>`; }
+function locPick(k,i,v){ const K=k+i; if(v==='custom'){ LOCCUST[K]=true; rerender(k); } else { LOCCUST[K]=false; trigSet(k,i,v); } }
+function trigRow(k,w,i){ const t=S.types.find(x=>x.key===w.type_key)||{}, K=cls(k), loc=w.type_key==='location', lbl=readingLabel(w.type_key), u=UNITS[w.type_key]||'';
+  const ctl=loc?locCtl(K,i,w):`<span class="pill"><input type="text" inputmode="decimal" aria-label="${esc(lbl)} change threshold" value="${esc(w.threshold)}" onchange="trigSet('${K}',${i},this.value)">${u?`<span class="u">${esc(u)}</span>`:''}</span>`;
+  return `<div class="trow"><span class="pre">${loc?'it moves ≥':esc(lbl.toLowerCase())+' changes ≥'}</span>${ctl}<span class="tbz" title="Counts toward the ${BUDGET} B budget">${t.bytes||0} B</span><button type="button" class="tdel" aria-label="Remove ${esc(lbl)} trigger" onclick="trigDel('${K}',${i})">✕</button></div>${loc&&(+w.threshold<25)?'<div class="jit">Below ~25 m, GPS jitter alone can trigger pushes.</div>':''}`; }
 function trigSelect(k){ const o=SF(k), have=o.watches.map(w=>w.type_key), left=BUDGET-trigUsed(o), K=cls(k);
   const opts=S.types.filter(t=>!have.includes(t.key)&&!(o.role==='readonly'&&t.key==='location'));
-  if(!opts.length) return `<span style="font-size:11.5px;color:var(--faint)">Every reading is already a trigger.</span>`;
-  return `<select class="inpsm" aria-label="Add a trigger" style="width:auto;display:inline-block" onchange="trigAdd('${K}',this.value)"><option value="">+ add a trigger…</option>${opts.map(t=>readingOption(t,left)).join("")}</select>`; }
+  if(!opts.length) return `<span class="faintnote">Every reading is already a trigger.</span>`;
+  return `<select class="addsel" aria-label="Add a trigger" onchange="trigAdd('${K}',this.value)"><option value="">+ add a trigger…</option>${opts.map(t=>readingOption(t,left)).join("")}</select>`; }
 function trigHtml(k){ const o=SF(k), used=trigUsed(o), over=used>BUDGET;
-  return `<div class="step" style="display:flex;justify-content:space-between"><span>Push triggers</span><span class="budget" style="color:${over?'var(--rose)':'var(--dim)'}">${used} / ${BUDGET} bytes</span></div>
-   <div class="note" style="margin-top:-6px">A trigger, not a filter — pick the change that should make the node send. Every push carries its full telemetry, so you receive all its readings regardless.</div>
-   <div class="meter"><i class="${over?'over':''}" style="width:${Math.min(100,used/BUDGET*100)}%"></i></div>
-   ${o.watches.map((w,i)=>trigRow(k,w,i)).join("")||'<div class="empty plain">no triggers — add one below</div>'}
-   <div style="margin-top:8px">${trigSelect(k)}</div>
-   <div class="err ${over?'':'hide'}" role="alert">${over?`Triggers use ${used} B — over the ${BUDGET} B cap. Remove one.`:''}</div>`; }
+  return `<div class="sec"><div class="slbl">${secIcon('trig')}Trigger a push when…${mtip(TIPS.trig)}</div>
+   <div class="trg">${o.watches.map((w,i)=>trigRow(k,w,i)).join("")||'<div class="empty plain">no triggers — add one below</div>'}</div>
+   <div class="tadd">${trigSelect(k)}<span class="budget${over?' over':''}" role="img" aria-label="${used} of ${BUDGET} bytes used"><span class="meter"><i style="width:${Math.min(100,used/BUDGET*100)}%"></i></span><span>${used} / ${BUDGET} B</span>${mtip(TIPS.budget)}</span></div>
+   <div class="err ${over?'':'hide'}" role="alert">${over?`Triggers use ${used} B — over the ${BUDGET} B cap. Remove one.`:''}</div></div>`; }
 function trigSet(k,i,v){ const o=SF(k); o.watches[i].threshold=parseFloat(v); rerender(k); }
 function trigDel(k,i){ const o=SF(k); o.watches.splice(i,1); rerender(k); }
-function trigAdd(k,key){ if(!key) return; const o=SF(k); o.watches.push({type_key:key,threshold:key==='location'?10:1}); rerender(k); }
+function trigAdd(k,key){ if(!key) return; const o=SF(k); o.watches.push({type_key:key,threshold:key==='location'?25:1}); rerender(k); }
 
 // ---------------- subscription modal (Turn on / Edit) — one modal, two modes ---------------- //
 // A node holds ONE subscription per client, so changing trigger / region / window / lease is always the
@@ -813,6 +843,7 @@ function trigAdd(k,key){ if(!key) return; const o=SF(k); o.watches.push({type_ke
 let RES = { pub:null, name:'', mode:'on', role:'admin', watches:[], region:'', leaseMin:60, win:'indef', customH:'', leaseTouched:false };
 function openSub(pub, mode){
   const s=S.status.sensors.find(x=>x.pubkey===pub); if(!s) return;
+  for(const x in LOCCUST) delete LOCCUST[x];   // reset transient custom-distance flags each open
   RES={ pub, name:s.name, mode, role:s.role||'admin', watches:(s.watches||[]).map(w=>({...w})) }; sfInit(RES,s);
   if(RES.role==='readonly') RES.watches=RES.watches.filter(w=>w.type_key!=='location');
   renderRes();
@@ -823,7 +854,7 @@ function resBad(){ return !!sfVals(RES).err||trigUsed(RES)>BUDGET; }
 function renderRes(){ const on=RES.mode==='on', nm=esc(RES.name||'node');
   $("#modal").innerHTML=`<div class="backdrop" onclick="if(event.target===this)closeAdd()"><div class="modal" role="dialog" aria-modal="true" aria-label="${on?'Turn on subscription':'Edit subscription'}">
    <div class="mhead"><h1>${on?`Turn on ${nm}`:`Edit subscription · ${nm}`}</h1><button type="button" class="close" onclick="closeAdd()" aria-label="Close">✕</button></div>
-   <div class="msub">${on?'Choose the trigger, region, window and lease, then SubSense subscribes this node over the mesh.':'Saving re-subscribes this node in place — no stop needed. It replaces the old subscription and the node pushes a fresh reading.'}</div>
+   <div class="msub">${on?'Subscribe this node over the mesh.':'Re-subscribes in place — no stop; a fresh reading follows.'}</div>
    ${trigHtml('RES')}
    ${sfHtml('RES')}
    <div class="mfoot"><button type="button" class="btn ghost" onclick="closeAdd()">Cancel</button><button type="button" class="btn primary" id="sf_ok" ${resBad()?'disabled':''} onclick="submitRes()">${on?'Turn on':'Save'}</button></div>
@@ -840,9 +871,10 @@ async function submitRes(){
   finally{ delete S.pending[k]; paint(); } }
 
 // ---------------- add sensor modal ---------------- //
-let ADD = { contact:null, role:"admin", region:"", leaseMin:60, win:"indef", customH:"", pw:"", key:"", watches:[{type_key:"location",threshold:10}], err:"" };
+let ADD = { contact:null, role:"admin", region:"", leaseMin:60, win:"indef", customH:"", pw:"", key:"", watches:[{type_key:"location",threshold:25}], err:"" };
 async function openAdd(){
-  ADD = { contact:null, role:"admin", region:"", leaseMin:60, win:"indef", customH:"", leaseTouched:false, pw:"", key:"", watches:[{type_key:"location",threshold:10}], err:"" };
+  for(const x in LOCCUST) delete LOCCUST[x];
+  ADD = { contact:null, role:"admin", region:"", leaseMin:60, win:"indef", customH:"", leaseTouched:false, pw:"", key:"", watches:[{type_key:"location",threshold:25}], err:"" };
   await loadDefaults(); sfInit(ADD,null);
   try{ S.contacts = await GET("/contacts"); }catch{ S.contacts=[]; }
   renderAdd();
