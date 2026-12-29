@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="SubSense">
+  <rect width="512" height="512" rx="112" fill="#111317"/>
+  <rect x="6" y="6" width="500" height="500" rx="106" fill="none" stroke="#2a2e35" stroke-width="4"/>
+  <!-- signal arcs + node, centred in the tile -->
+  <g transform="translate(-20 -78)">
+    <g fill="none" stroke="#4788e6" stroke-width="30" stroke-linecap="round">
+      <path d="M196 360 A 96 96 0 0 1 356 274" opacity="0.95"/>
+      <path d="M162 388 A 150 150 0 0 1 390 324" opacity="0.6"/>
+      <path d="M128 416 A 204 204 0 0 1 424 374" opacity="0.32"/>
+    </g>
+    <circle cx="178" cy="356" r="34" fill="#46c88e"/>
+    <circle cx="178" cy="356" r="34" fill="none" stroke="#111317" stroke-width="8"/>
+  </g>
+</svg>

@@ -720,9 +720,11 @@ function SF(k){ return k==="ADD"?ADD:(k==="EDIT"?EDIT:(k==="DEF"?DEF:RES)); }
 const LEASE_MIN=10, LEASE_MAX=1092;
 function winHours(o){ if(o.win==="indef") return null; if(o.win==="custom"){ const h=Number(o.customH); return h>0?h:null; }
   const w=WIN_OPTS.find(x=>x[0]===o.win); return w&&w[2]?w[2]:null; }
-// Lease defaults to the largest value <= the tracking window (indefinite -> the max), until the user drags it.
-function sfAuto(o){ if(o.leaseTouched) return; const h=winHours(o);
-  o.leaseMin = h==null ? LEASE_MAX : Math.max(LEASE_MIN, Math.min(LEASE_MAX, Math.round(h*60))); }
+// The lease can NEVER exceed the tracking window. leaseCap is that ceiling (indefinite -> the max);
+// it's the slider's max, and the lease is clamped to it on open, on window change, and on drag.
+function leaseCap(o){ const h=winHours(o); return h==null?LEASE_MAX:Math.max(LEASE_MIN,Math.min(LEASE_MAX,Math.round(h*60))); }
+function sfAuto(o){ if(o.leaseTouched) return; o.leaseMin=leaseCap(o); }   // auto-size to the window when untouched
+function sfClampLease(o){ o.leaseMin=Math.max(LEASE_MIN,Math.min(Math.round(Number(o.leaseMin)||LEASE_MIN),leaseCap(o))); }
 function winFromHours(o,h){ if(h==null||!(h>0)){ o.win="indef"; o.customH=""; return; }
   const m=WIN_OPTS.find(w=>w[2]&&Math.abs(w[2]-h)<0.01); o.win=m?m[0]:"custom"; o.customH=Math.round(h*10)/10; }
 const clampLease=m=>Math.max(LEASE_MIN,Math.min(LEASE_MAX,Math.round(m)));
@@ -733,11 +735,12 @@ function sfInit(o,s){ const d=(o!==EDIT&&o!==DEF&&S.defaults)||null; o.leaseTouc
   o.region=(s&&s.region)||(d&&d.default_region)||"";
   o.leaseMin = s&&s.duration_secs ? clampLease(s.duration_secs/60) : (d&&d.default_duration_secs ? clampLease(d.default_duration_secs/60) : 60);
   const tu=s&&s.track_until, now=Date.now()/1000;
-  if(o===DEF){ winFromHours(o, S.defaults&&S.defaults.default_track_window_hours); o.leaseMin = S.defaults&&S.defaults.default_duration_secs ? clampLease(S.defaults.default_duration_secs/60) : 60; o.region=(S.defaults&&S.defaults.default_region)||""; return; }
+  if(o===DEF){ winFromHours(o, S.defaults&&S.defaults.default_track_window_hours); o.leaseMin = S.defaults&&S.defaults.default_duration_secs ? clampLease(S.defaults.default_duration_secs/60) : 60; o.region=(S.defaults&&S.defaults.default_region)||""; sfClampLease(o); return; }
   // a stale (past) window must not survive into a resume — it would auto-pause at once
   if(tu&&tu>now) winFromHours(o,(tu-now)/3600);
   else if(tu||!d) { o.win="indef"; o.customH=""; }          // stale -> indefinite; no node window and no defaults -> indefinite
-  else winFromHours(o,d.default_track_window_hours); }
+  else winFromHours(o,d.default_track_window_hours);
+  sfClampLease(o); }        // a node's stored lease can exceed the window -> clamp it down on open
 function sfRegions(){ const seen=[]; for(const s of (S.status&&S.status.sensors)||[]){ const r=(s.region||"").trim(); if(r&&!seen.includes(r)) seen.push(r); } return seen; }
 function sfVals(o){   // -> {err, region, duration_secs, track_until, hours}
   const region=(o.region||"").trim(); let err="";
@@ -750,12 +753,12 @@ function sfVals(o){   // -> {err, region, duration_secs, track_until, hours}
   return { err, region, duration_secs:Math.round(lm*60), track_until, hours:winHours(o) }; }
 function sfErrText(o){ const v=sfVals(o); return v.err==="Region is required."?"":v.err; }
 function leaseText(m){ m=Number(m); return `every ${m} min (${(m/60).toFixed(1)} h)`; }
-function sfSet(k,f,val){ const o=SF(k); o[f]=val; if(f==="customH") sfAuto(o); sfSync(k); }
-function sfLease(k,val){ const o=SF(k); o.leaseMin=Number(val); o.leaseTouched=true; sfSync(k); }
+function sfSet(k,f,val){ const o=SF(k); o[f]=val; if(f==="customH"){ sfAuto(o); sfClampLease(o); } sfSync(k); }
+function sfLease(k,val){ const o=SF(k); o.leaseMin=Math.min(Number(val),leaseCap(o)); o.leaseTouched=true; sfSync(k); }
 function sfSync(k){ const o=SF(k), v=sfVals(o), ok=$("#sf_ok"), e=$("#sf_err"), sl=$("#sf_lease"), ro=$("#sf_leaseout");
   if(sl&&Number(sl.value)!==Number(o.leaseMin)) sl.value=o.leaseMin; if(ro) ro.textContent=leaseText(o.leaseMin);
   if(ok) ok.disabled=!!v.err; if(e){ const m=sfErrText(o); e.textContent=m; e.classList.toggle("hide",!m); } }
-function sfWin(k,val){ const o=SF(k); o.win=val; sfAuto(o); rerender(k); setTimeout(()=>{ const c=$("#sf_custom"); if(val==="custom"&&c) c.focus(); },0); }
+function sfWin(k,val){ const o=SF(k); o.win=val; sfAuto(o); sfClampLease(o); rerender(k); setTimeout(()=>{ const c=$("#sf_custom"); if(val==="custom"&&c) c.focus(); },0); }
 function rerender(k){ ({ADD:renderAdd,EDIT:renderEdit,RES:renderRes,DEF:renderDefCard})[k](); }
 function sfHtml(k){ const o=SF(k), regs=sfRegions(), m=sfErrText(o), isDef=k==="DEF";
   return `<div class="step"><label for="sf_region">${isDef?'Default region (flood scope)':'Region (flood scope)'} ${isDef?'':'<span class="req">required</span>'}</label></div>
@@ -767,7 +770,7 @@ function sfHtml(k){ const o=SF(k), regs=sfRegions(), m=sfErrText(o), isDef=k==="
    ${o.win==='custom'?`<input class="inpsm sfnum" id="sf_custom" type="number" min="0.1" step="any" inputmode="decimal" aria-label="Custom window in hours" value="${esc(o.customH)}" oninput="sfSet('${cls(k)}','customH',this.value)"><span class="sfu">hours</span>`:''}</div>
    <div class="note">Auto-stop after this; renewals keep it alive until then. One lease caps at ~18 h, so longer windows are chained renewals.</div>
    <div class="step"><label for="sf_lease">${isDef?'Default renewal / lease length':'Renewal / lease length'}</label></div>
-   <div class="sfrow"><input class="sfrange" id="sf_lease" type="range" min="${LEASE_MIN}" max="${LEASE_MAX}" step="1" value="${esc(o.leaseMin)}" oninput="sfLease('${cls(k)}',this.value)"><output class="sfout" id="sf_leaseout" for="sf_lease">${esc(leaseText(o.leaseMin))}</output></div>
+   <div class="sfrow"><input class="sfrange" id="sf_lease" type="range" min="${LEASE_MIN}" max="${leaseCap(o)}" step="1" value="${esc(o.leaseMin)}" oninput="sfLease('${cls(k)}',this.value)"><output class="sfout" id="sf_leaseout" for="sf_lease">${esc(leaseText(o.leaseMin))}</output></div>
    <div class="note">Sized to the tracking window by default; drag to override. Longer = less airtime but a longer blind-spot if the node drops. A lease as long as a short window means no renewal is needed.</div>
    <div class="err ${m?'':'hide'}" id="sf_err" role="alert">${esc(m)}</div>`; }
 
