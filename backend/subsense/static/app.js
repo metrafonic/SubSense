@@ -560,7 +560,7 @@ function vNodeDetail(v){
         : !s.subscribed ? '<span class="s-recover">Not subscribed yet — SubSense is (re)connecting. You can still Request a reading now.</span>'
         : ''}
       <span class="s-foot-r">
-        <button type="button" class="lnk" onclick="openEditWatches('${s.pubkey}')">Edit watches</button>
+        <button type="button" class="lnk" onclick="openEdit('${s.pubkey}')">Edit</button>
         <span class="dvdr">·</span>
         <button type="button" class="lnk del" onclick="removeSensor('${s.pubkey}')">Remove</button>
       </span>
@@ -608,7 +608,7 @@ function sensorCard(s){
         : !s.subscribed ? '<span class="s-recover">Not subscribed yet — SubSense is (re)connecting. You can still Request a reading now.</span>'
         : ''}
       <span class="s-foot-r">
-        <button type="button" class="lnk" onclick="openEditWatches('${s.pubkey}')">Edit watches</button>
+        <button type="button" class="lnk" onclick="openEdit('${s.pubkey}')">Edit</button>
         <span class="dvdr">·</span>
         <button type="button" class="lnk del" onclick="removeSensor('${s.pubkey}')">Remove</button>
       </span>
@@ -716,7 +716,7 @@ async function removeSensor(pub){ if(!confirm("Remove this node and its Home Ass
 
 // ---------------- shared subscription settings (Add / Edit / Resume) ---------------- //
 const WIN_OPTS=[["indef","Until I stop it",null],["1","1 hour",1],["6","6 hours",6],["12","12 hours",12],["24","1 day",24],["72","3 days",72],["168","7 days",168],["custom","Custom…",null]];
-function SF(k){ return k==="ADD"?ADD:(k==="EDIT"?EDIT:(k==="DEF"?DEF:RES)); }
+function SF(k){ return k==="ADD"?ADD:(k==="DEF"?DEF:RES); }
 const LEASE_MIN=10, LEASE_MAX=1092;
 function winHours(o){ if(o.win==="indef") return null; if(o.win==="custom"){ const h=Number(o.customH); return h>0?h:null; }
   const w=WIN_OPTS.find(x=>x[0]===o.win); return w&&w[2]?w[2]:null; }
@@ -730,8 +730,8 @@ function winFromHours(o,h){ if(h==null||!(h>0)){ o.win="indef"; o.customH=""; re
 const clampLease=m=>Math.max(LEASE_MIN,Math.min(LEASE_MAX,Math.round(m)));
 async function loadDefaults(){ try{ S.defaults=await GET("/settings"); }catch{ if(!S.defaults) S.defaults=null; } return S.defaults; }
 // Seed a field group. A node's own config wins; the saved defaults fill only what the node leaves unset.
-// Edit never takes defaults (the node's config is the truth there).
-function sfInit(o,s){ const d=(o!==EDIT&&o!==DEF&&S.defaults)||null; o.leaseTouched=false;
+// Edit mode never takes defaults (the node's config is the truth there).
+function sfInit(o,s){ const d=(o.mode!=="edit"&&o!==DEF&&S.defaults)||null; o.leaseTouched=false;
   o.region=(s&&s.region)||(d&&d.default_region)||"";
   o.leaseMin = s&&s.duration_secs ? clampLease(s.duration_secs/60) : (d&&d.default_duration_secs ? clampLease(d.default_duration_secs/60) : 60);
   const tu=s&&s.track_until, now=Date.now()/1000;
@@ -759,7 +759,7 @@ function sfSync(k){ const o=SF(k), v=sfVals(o), ok=$("#sf_ok"), e=$("#sf_err"), 
   if(sl&&Number(sl.value)!==Number(o.leaseMin)) sl.value=o.leaseMin; if(ro) ro.textContent=leaseText(o.leaseMin);
   if(ok) ok.disabled=!!v.err; if(e){ const m=sfErrText(o); e.textContent=m; e.classList.toggle("hide",!m); } }
 function sfWin(k,val){ const o=SF(k); o.win=val; sfAuto(o); sfClampLease(o); rerender(k); setTimeout(()=>{ const c=$("#sf_custom"); if(val==="custom"&&c) c.focus(); },0); }
-function rerender(k){ ({ADD:renderAdd,EDIT:renderEdit,RES:renderRes,DEF:renderDefCard})[k](); }
+function rerender(k){ ({ADD:renderAdd,RES:renderRes,DEF:renderDefCard})[k](); }
 function sfHtml(k){ const o=SF(k), regs=sfRegions(), m=sfErrText(o), isDef=k==="DEF";
   return `<div class="step"><label for="sf_region">${isDef?'Default region (flood scope)':'Region (flood scope)'} ${isDef?'':'<span class="req">required</span>'}</label></div>
    <input class="inpsm" id="sf_region" list="sf_regions" ${isDef?'':'required'} placeholder="e.g. eu-west" autocomplete="off" value="${esc(o.region||'')}" oninput="sfSet('${cls(k)}','region',this.value)">
@@ -787,28 +787,56 @@ async function saveDefaults(btn){ const v=sfVals(DEF); if(v.err) return; const d
   catch(e){ if(e.message!=="auth"){ const m=$("#sf_err"); if(m){ m.textContent=e.message; m.classList.remove("hide"); } toast("Save failed: "+e.message,"err"); } }
   finally{ done(); } }
 
-// ---------------- resume (OFF -> ON) settings modal ---------------- //
-let RES = { pub:null, name:'', watches:[], region:'', leaseMin:60, win:'indef', customH:'', leaseTouched:false };
-function openResume(pub){
+// ---------------- shared push-trigger editor (Add + Turn on + Edit) ---------------- //
+const BUDGET=14;
+function trigUsed(o){ return o.watches.reduce((a,w)=>{const t=S.types.find(x=>x.key===w.type_key);return a+(t?t.bytes:0);},0); }
+function trigRow(k,w,i){ const t=S.types.find(x=>x.key===w.type_key)||{}, K=cls(k);
+  return `<div class="wrow"><span class="wn">${esc(readingLabel(w.type_key))}</span><span class="wt">${w.type_key==='location'?'moved ≥':'Δ ≥'}</span><input class="inpsm" aria-label="${esc(readingLabel(w.type_key))} threshold" value="${esc(w.threshold)}" onchange="trigSet('${K}',${i},this.value)"><span class="wto">to ${t.platform==='device_tracker'?'device_tracker':(t.platform||'sensor')} <span class="bz">${t.bytes||0} B</span> <button type="button" class="x" aria-label="Remove trigger" onclick="trigDel('${K}',${i})">✕</button></span></div>${noiseHint(w)}`; }
+function trigSelect(k){ const o=SF(k), have=o.watches.map(w=>w.type_key), left=BUDGET-trigUsed(o), K=cls(k);
+  const opts=S.types.filter(t=>!have.includes(t.key)&&!(o.role==='readonly'&&t.key==='location'));
+  if(!opts.length) return `<span style="font-size:11.5px;color:var(--faint)">Every reading is already a trigger.</span>`;
+  return `<select class="inpsm" aria-label="Add a trigger" style="width:auto;display:inline-block" onchange="trigAdd('${K}',this.value)"><option value="">+ add a trigger…</option>${opts.map(t=>readingOption(t,left)).join("")}</select>`; }
+function trigHtml(k){ const o=SF(k), used=trigUsed(o), over=used>BUDGET;
+  return `<div class="step" style="display:flex;justify-content:space-between"><span>Push triggers</span><span class="budget" style="color:${over?'var(--rose)':'var(--dim)'}">${used} / ${BUDGET} bytes</span></div>
+   <div class="note" style="margin-top:-6px">A trigger, not a filter — pick the change that should make the node send. Every push carries its full telemetry, so you receive all its readings regardless.</div>
+   <div class="meter"><i class="${over?'over':''}" style="width:${Math.min(100,used/BUDGET*100)}%"></i></div>
+   ${o.watches.map((w,i)=>trigRow(k,w,i)).join("")||'<div class="empty plain">no triggers — add one below</div>'}
+   <div style="margin-top:8px">${trigSelect(k)}</div>
+   <div class="err ${over?'':'hide'}" role="alert">${over?`Triggers use ${used} B — over the ${BUDGET} B cap. Remove one.`:''}</div>`; }
+function trigSet(k,i,v){ const o=SF(k); o.watches[i].threshold=parseFloat(v); rerender(k); }
+function trigDel(k,i){ const o=SF(k); o.watches.splice(i,1); rerender(k); }
+function trigAdd(k,key){ if(!key) return; const o=SF(k); o.watches.push({type_key:key,threshold:key==='location'?10:1}); rerender(k); }
+
+// ---------------- subscription modal (Turn on / Edit) — one modal, two modes ---------------- //
+// A node holds ONE subscription per client, so changing trigger / region / window / lease is always the
+// same op: a fresh subscribe that overwrites the old one (PUT /watches re-subscribes live, stores when paused).
+let RES = { pub:null, name:'', mode:'on', role:'admin', watches:[], region:'', leaseMin:60, win:'indef', customH:'', leaseTouched:false };
+function openSub(pub, mode){
   const s=S.status.sensors.find(x=>x.pubkey===pub); if(!s) return;
-  RES={ pub, name:s.name, watches:(s.watches||[]).map(w=>({...w})) }; sfInit(RES,s);
+  RES={ pub, name:s.name, mode, role:s.role||'admin', watches:(s.watches||[]).map(w=>({...w})) }; sfInit(RES,s);
+  if(RES.role==='readonly') RES.watches=RES.watches.filter(w=>w.type_key!=='location');
   renderRes();
 }
-function renderRes(){
-  $("#modal").innerHTML=`<div class="backdrop" onclick="if(event.target===this)closeAdd()"><div class="modal" role="dialog" aria-modal="true" aria-label="Turn on subscription">
-   <div class="mhead"><h1>Turn on ${esc(RES.name||'node')}</h1><button type="button" class="close" onclick="closeAdd()" aria-label="Close">✕</button></div>
-   <div class="msub">Choose where, how long and how often before SubSense re-subscribes this node over the mesh. Its push trigger stays as is.</div>
+function openResume(pub){ openSub(pub,'on'); }
+function openEdit(pub){ openSub(pub,'edit'); }
+function resBad(){ return !!sfVals(RES).err||trigUsed(RES)>BUDGET; }
+function renderRes(){ const on=RES.mode==='on', nm=esc(RES.name||'node');
+  $("#modal").innerHTML=`<div class="backdrop" onclick="if(event.target===this)closeAdd()"><div class="modal" role="dialog" aria-modal="true" aria-label="${on?'Turn on subscription':'Edit subscription'}">
+   <div class="mhead"><h1>${on?`Turn on ${nm}`:`Edit subscription · ${nm}`}</h1><button type="button" class="close" onclick="closeAdd()" aria-label="Close">✕</button></div>
+   <div class="msub">${on?'Choose the trigger, region, window and lease, then SubSense subscribes this node over the mesh.':'Saving re-subscribes this node in place — no stop needed. It replaces the old subscription and the node pushes a fresh reading.'}</div>
+   ${trigHtml('RES')}
    ${sfHtml('RES')}
-   <div class="mfoot"><button type="button" class="btn ghost" onclick="closeAdd()">Cancel</button><button type="button" class="btn primary" id="sf_ok" ${sfVals(RES).err?'disabled':''} onclick="submitResume()">Turn on</button></div>
+   <div class="mfoot"><button type="button" class="btn ghost" onclick="closeAdd()">Cancel</button><button type="button" class="btn primary" id="sf_ok" ${resBad()?'disabled':''} onclick="submitRes()">${on?'Turn on':'Save'}</button></div>
    </div></div>`;
 }
-async function submitResume(){
-  const v=sfVals(RES); if(v.err) return renderRes();
-  const pub=RES.pub, k=pendKey(pub,"sub"); if(S.pending[k]) return;
-  closeAdd(); S.pending[k]="subscribing…"; paint();   // working-state spans the PUT and the resume
-  try{ await PUT(`/sensors/${pub}/watches`,{watches:RES.watches,region:v.region,duration_secs:v.duration_secs,track_until:v.track_until});
-    await POST(`/sensors/${pub}/resume`,{}); toast("Subscription resumed","ok"); }
-  catch(e){ if(e.message!=="auth") toast("Could not turn on: "+e.message,"err"); }
+async function submitRes(){
+  const v=sfVals(RES); if(v.err||trigUsed(RES)>BUDGET) return renderRes();
+  const pub=RES.pub, on=RES.mode==='on', k=pendKey(pub,"sub"); if(S.pending[k]) return;
+  const body={watches:RES.watches,region:v.region,duration_secs:v.duration_secs,track_until:v.track_until};
+  closeAdd(); S.pending[k]=on?"subscribing…":"re-subscribing…"; paint();   // working-state spans the PUT (+resume)
+  try{ await PUT(`/sensors/${pub}/watches`,body);
+    if(on){ await POST(`/sensors/${pub}/resume`,{}); toast("Subscription resumed","ok"); } else toast("Subscription saved — re-subscribing","ok"); }
+  catch(e){ if(e.message!=="auth") toast((on?"Could not turn on: ":"Save failed: ")+e.message,"err"); }
   finally{ delete S.pending[k]; paint(); } }
 
 // ---------------- add sensor modal ---------------- //
@@ -820,9 +848,7 @@ async function openAdd(){
   renderAdd();
 }
 function closeAdd(){ $("#modal").innerHTML=""; }
-function budgetUsed(){ return ADD.watches.reduce((a,w)=>{const t=S.types.find(x=>x.key===w.type_key);return a+(t?t.bytes:0);},0); }
 function renderAdd(){
-  const used=budgetUsed(), over=used>14;
   const sensors=S.contacts.filter(c=>c.type===4||c.type===undefined);
   $("#modal").innerHTML=`<div class="backdrop" onclick="if(event.target===this)closeAdd()"><div class="modal" role="dialog" aria-modal="true" aria-label="Add node">
    <div class="mhead"><h1>Add node</h1><button type="button" class="close" onclick="closeAdd()" aria-label="Close">✕</button></div>
@@ -831,76 +857,29 @@ function renderAdd(){
    <div class="pick">${sensors.length?sensors.map((c,i)=>`<div class="opt ${ADD.contact&&ADD.contact.pubkey===c.pubkey?'sel':''}" onclick="pickContact(${i})"><span class="radio"></span><span><span class="pn">${esc(c.name||'(unnamed)')}</span> <span class="pid">${esc(c.pubkey.slice(0,12))}</span></span><span class="pmeta"><span class="kind">node</span> ${c.path_known?'· direct':''}</span></div>`).join(""):'<div class="empty plain" style="padding:12px 14px">No nodes heard yet.</div>'}</div>
    <div class="orkey" style="display:flex;gap:10px;align-items:center;margin-top:10px"><span style="font-size:12px;color:var(--faint)">or</span><input class="inpsm" id="add_key" placeholder="paste a public key…" value="${esc(ADD.key||'')}" oninput="ADD.key=this.value.trim();ADD.contact=ADD.key?{pubkey:ADD.key,name:'',type:4}:null"></div>
    <div class="step">Log in</div>
-   <div class="seg">${["admin","readonly"].map(r=>`<input type="radio" name="r" id="r_${r}" ${r===ADD.role?'checked':''} onclick="ADD.role='${r}';renderAdd()"><label for="r_${r}">${r==='admin'?'Admin':'Read-only'}</label>`).join("")}</div>
+   <div class="seg">${["admin","readonly"].map(r=>`<input type="radio" name="r" id="r_${r}" ${r===ADD.role?'checked':''} onclick="ADD.role='${r}';if(ADD.role==='readonly')ADD.watches=ADD.watches.filter(w=>w.type_key!=='location');renderAdd()"><label for="r_${r}">${r==='admin'?'Admin':'Read-only'}</label>`).join("")}</div>
    <div class="note" style="margin-top:-6px">Admin receives location. Read-only receives telemetry with location withheld by the node.</div>
    <input class="inpsm" id="add_pw" type="password" placeholder="password" autocomplete="off" aria-label="Node login password" value="${esc(ADD.pw||'')}" oninput="ADD.pw=this.value" style="margin-top:10px">
+   ${trigHtml('ADD')}
    ${sfHtml('ADD')}
-   <div class="step" style="display:flex;justify-content:space-between"><span>Push trigger</span><span class="budget" style="color:${over?'var(--rose)':'var(--dim)'}">${used} / 14 bytes</span></div>
-   <div class="note" style="margin-top:-6px">A trigger, not a filter — pick the change that should make the node send. Every push carries its full telemetry, so you'll receive all its readings regardless of what you pick here.</div>
-   <div class="meter"><i class="${over?'over':''}" style="width:${Math.min(100,used/14*100)}%"></i></div>
-   ${ADD.watches.map((w,i)=>watchRow(w,i)).join("")}
-   <div style="margin-top:8px">${addReadingSelect()}</div>
    <div class="err ${ADD.err?'':'hide'}">${esc(ADD.err||'')}</div>
-   <div class="mfoot"><button class="btn ghost" onclick="closeAdd()">Cancel</button><button type="button" class="btn primary" id="sf_ok" ${sfVals(ADD).err?'disabled':''} onclick="submitAdd(this)">Add &amp; subscribe</button></div>
+   <div class="mfoot"><button class="btn ghost" onclick="closeAdd()">Cancel</button><button type="button" class="btn primary" id="sf_ok" ${(sfVals(ADD).err||trigUsed(ADD)>BUDGET)?'disabled':''} onclick="submitAdd(this)">Add &amp; subscribe</button></div>
    </div></div>`;
 }
-function watchRow(w,i){ const t=S.types.find(x=>x.key===w.type_key)||{}; return `<div class="wrow"><span class="wn">${esc(readingLabel(w.type_key))}</span><span class="wt">${w.type_key==='location'?'moved ≥':'Δ ≥'}</span><input class="inpsm" value="${esc(w.threshold)}" onchange="ADD.watches[${i}].threshold=parseFloat(this.value);renderAdd()"><span class="wto">to ${t.platform==='device_tracker'?'device_tracker':(t.platform||'sensor')} <span class="bz">${t.bytes||0} B</span> <span class="x" onclick="ADD.watches.splice(${i},1);renderAdd()">✕</span></span></div>${noiseHint(w)}`; }
 function readingOption(t,left){ const fits=t.bytes<=left;
   const note=t.unreliable?' · unreliable':''; const over=fits?'':` — needs ${t.bytes} B, ${left} left`;
   return `<option value="${esc(t.key)}" ${fits?'':'disabled'}>${esc(readingLabel(t.key))} · ${t.bytes} B${note}${over}</option>`;
-}
-function addReadingSelect(){ const have=ADD.watches.map(w=>w.type_key); const left=14-budgetUsed();
-  const opts=S.types.filter(t=>!have.includes(t.key)&&!(ADD.role==='readonly'&&t.key==='location'));
-  if(!opts.length) return `<span style="font-size:11.5px;color:var(--faint)">Every reading is already in the watch set.</span>`;
-  return `<select class="inpsm" style="width:auto;display:inline-block" onchange="if(this.value){ADD.watches.push({type_key:this.value,threshold:this.value==='location'?10:1});renderAdd();}"><option value="">+ add reading…</option>${opts.map(t=>readingOption(t,left)).join("")}</select>`;
 }
 function pickContact(i){ ADD.contact=S.contacts.filter(c=>c.type===4||c.type===undefined)[i]; ADD.key=""; renderAdd(); }
 async function submitAdd(btn){
   if(!ADD.contact){ ADD.err="Pick a node or paste a key."; return renderAdd(); }
   const pub=(ADD.contact.pubkey||"").trim();
   if(!/^[0-9a-f]{64}$/i.test(pub)){ ADD.err="A public key must be 64 hex characters."; return renderAdd(); }
-  if(budgetUsed()>14){ ADD.err="Watch set is over 14 bytes."; return renderAdd(); }
+  if(trigUsed(ADD)>BUDGET){ ADD.err="Watch set is over 14 bytes."; return renderAdd(); }
   const sv=sfVals(ADD); if(sv.err){ ADD.err=sv.err; return renderAdd(); }
   const done=busy(btn,"Subscribing…");
   try{ await POST("/sensors",{pubkey:pub,name:ADD.contact.name,role:ADD.role,password:ADD.pw||"",watches:ADD.watches,region:sv.region,duration_secs:sv.duration_secs,track_until:sv.track_until}); closeAdd(); toast("Node added — subscribing","ok"); }
   catch(e){ ADD.err=e.message; toast("Add failed: "+e.message,"err"); renderAdd(); }
-  finally{ done(); }
-}
-
-// ---------------- edit watches modal ---------------- //
-let EDIT = { pub:null, name:'', watches:[], region:'', leaseMin:60, win:'indef', customH:'', err:'' };
-function openEditWatches(pub){
-  const s=S.status.sensors.find(x=>x.pubkey===pub); if(!s) return;
-  EDIT={ pub, name:s.name, watches:(s.watches||[]).map(w=>({...w})), err:'' }; sfInit(EDIT,s);
-  renderEdit();
-}
-function editBudget(){ return EDIT.watches.reduce((a,w)=>{const t=S.types.find(x=>x.key===w.type_key);return a+(t?t.bytes:0);},0); }
-function renderEdit(){
-  const used=editBudget(), over=used>14;
-  $("#modal").innerHTML=`<div class="backdrop" onclick="if(event.target===this)closeAdd()"><div class="modal" role="dialog" aria-modal="true" aria-label="Edit node">
-   <div class="mhead"><h1>Edit ${esc(EDIT.name||'node')}</h1><button type="button" class="close" onclick="closeAdd()" aria-label="Close">✕</button></div>
-   <div class="msub">A push trigger re-subscribes over the mesh — the threshold lives in the subscription, not on the device. Every push carries the node's full telemetry, so you receive all its readings; you only choose which change triggers a send.</div>
-   ${sfHtml('EDIT')}
-   <div class="step" style="display:flex;justify-content:space-between"><span>Push trigger</span><span class="budget" style="color:${over?'var(--rose)':'var(--dim)'}">${used} / 14 bytes</span></div>
-   <div class="meter"><i class="${over?'over':''}" style="width:${Math.min(100,used/14*100)}%"></i></div>
-   ${EDIT.watches.map((w,i)=>editWatchRow(w,i)).join("")||'<div class="empty plain">no watches — add one below</div>'}
-   <div style="margin-top:8px">${editAddSelect()}</div>
-   <div class="err ${EDIT.err?'':'hide'}">${esc(EDIT.err||'')}</div>
-   <div class="mfoot"><button class="btn ghost" onclick="closeAdd()">Cancel</button><button type="button" class="btn primary" id="sf_ok" ${sfVals(EDIT).err?'disabled':''} onclick="submitEdit(this)">Save &amp; re-subscribe</button></div>
-   </div></div>`;
-}
-function editWatchRow(w,i){ const t=S.types.find(x=>x.key===w.type_key)||{}; return `<div class="wrow"><span class="wn">${esc(readingLabel(w.type_key))}</span><span class="wt">${w.type_key==='location'?'moved ≥':'Δ ≥'}</span><input class="inpsm" value="${esc(w.threshold)}" onchange="EDIT.watches[${i}].threshold=parseFloat(this.value);renderEdit()"><span class="wto">to ${t.platform==='device_tracker'?'device_tracker':(t.platform||'sensor')} <span class="bz">${t.bytes||0} B</span> <span class="x" onclick="EDIT.watches.splice(${i},1);renderEdit()">✕</span></span></div>${noiseHint(w)}`; }
-function editAddSelect(){ const have=EDIT.watches.map(w=>w.type_key); const left=14-editBudget();
-  const opts=S.types.filter(t=>!have.includes(t.key));
-  if(!opts.length) return `<span style="font-size:11.5px;color:var(--faint)">Every reading is already in the watch set.</span>`;
-  return `<select class="inpsm" style="width:auto;display:inline-block" onchange="if(this.value){EDIT.watches.push({type_key:this.value,threshold:this.value==='location'?10:1});renderEdit();}"><option value="">+ add reading…</option>${opts.map(t=>readingOption(t,left)).join("")}</select>`;
-}
-async function submitEdit(btn){
-  if(editBudget()>14){ EDIT.err="Watch set is over 14 bytes."; return renderEdit(); }
-  const sv=sfVals(EDIT); if(sv.err){ EDIT.err=sv.err; return renderEdit(); }
-  const done=busy(btn,"Re-subscribing…");
-  try{ await PUT(`/sensors/${EDIT.pub}/watches`,{watches:EDIT.watches,region:sv.region,duration_secs:sv.duration_secs,track_until:sv.track_until}); closeAdd(); toast("Watches saved — re-subscribing","ok"); }
-  catch(e){ EDIT.err=e.message; toast("Save failed: "+e.message,"err"); renderEdit(); }
   finally{ done(); }
 }
 
