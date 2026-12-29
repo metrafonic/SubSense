@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import dataclasses
 import time
 from typing import Optional
 
@@ -17,7 +18,7 @@ from . import lpp
 from .history import History
 from .meshcore_client import MeshcoreClient, MeshcoreError
 from .mqtt_ha import HaMqtt
-from .models import AppConfig, SensorConfig, SensorStatus, Reading, LinkStatus
+from .models import MAX_DURATION_SECS, MIN_DURATION_SECS, AppConfig, SensorConfig, SensorStatus, Reading, LinkStatus
 
 log = logging.getLogger("subsense.manager")
 
@@ -34,12 +35,38 @@ class SensorRuntime:
         self.lock = asyncio.Lock()           # serialize config changes vs the renewal loop
         self.next_retry: float = 0.0         # don't retry a dead node before this (backoff)
         self.backoff: int = 60               # current retry interval, grows to a cap
+        self.last_fix_at: Optional[float] = None   # last non-0,0 location seen
+
+
+GPS_FIX_WINDOW = 1800.0   # ~2 read-cycles; a fix older than this reads as "unknown"
+
+
+def effective_duration(duration_secs: int) -> int:
+    """Subscription lease we actually request, clamped to [MIN, MAX]_DURATION_SECS."""
+    return min(MAX_DURATION_SECS, max(MIN_DURATION_SECS, int(duration_secs or 0)))
+
+
+def renewal_lead(duration_secs: int) -> float:
+    """Seconds before expiry at which renewal starts (doc §3)."""
+    return max(180.0, 0.3 * effective_duration(duration_secs))
+
+
+def _eff_cfg(sc: SensorConfig) -> SensorConfig:
+    """Copy of the config with the duration clamped (the stored config is untouched)."""
+    eff = effective_duration(sc.duration_secs)
+    if sc.duration_secs == eff:
+        return sc
+    return dataclasses.replace(sc, duration_secs=eff)
+
+
+_UNSET = object()   # "argument not provided" (distinct from None = clear)
 
 
 class BridgeManager:
     def __init__(self):
         self.cfg: AppConfig = cfgmod.load_config()
         self.mesh = MeshcoreClient(on_readings=self._on_readings)
+        self.mesh.on_rx = self._on_rx
         self.ha: Optional[HaMqtt] = None
         self.companion = LinkStatus()
         self.mqtt = LinkStatus()
@@ -173,10 +200,10 @@ class BridgeManager:
             raise MeshcoreError("login got no reply — node unreachable/asleep, or wrong password")
         rt.status.logged_in = True
 
-        res = await self.mesh.subscribe(contact, sc)
+        res = await self.mesh.subscribe(contact, _eff_cfg(sc))
         rt.status.subscribed = True
         rt.status.scope = res.get("scope")
-        rt.status.expires_at = time.time() + res.get("expiry_secs", sc.duration_secs)
+        self._set_lease(rt, time.time(), res)
 
         if self.ha:
             self.ha.publish_discovery(full_pub, rt.status.name, keys)
@@ -204,6 +231,12 @@ class BridgeManager:
             t = lpp.get(r.type_key)
             if r.type_key == "location" and isinstance(r.value, dict):
                 lat = r.value.get("latitude"); lon = r.value.get("longitude")
+                if lat is not None and lon is not None:
+                    if lat == 0 and lon == 0:
+                        rt.status.gps_fix = False
+                    else:
+                        rt.status.gps_fix = True
+                        rt.last_fix_at = time.time()
                 if lat is not None and lon is not None and not (lat == 0 and lon == 0):
                     acc = 15
                     extra = {"source": r.source, "scope": rt.status.scope}
@@ -224,6 +257,9 @@ class BridgeManager:
         rt.status.path_known = pinfo.get("path_known", False)
         rt.status.hops = pinfo.get("hops")
         rt.status.route = "direct" if rt.status.path_known else "flood"
+        lh = self.mesh.last_hop_for_push(pub_pre, time.time())
+        if lh:
+            rt.status.last_hop = {**lh, "src": "push"}
         # persist now that the per-push path context is known (for trends + the log)
         self.history.record(full, readings, scope=rt.status.scope,
                             route=rt.status.route, hops=rt.status.hops)
@@ -234,7 +270,27 @@ class BridgeManager:
             self.ha.publish_diag(full, rt.status)
         await self._broadcast({"kind": "reading", "pubkey": full,
                                "readings": [r.__dict__ for r in readings],
+                               "last_hop": rt.status.last_hop,
                                "status": self._sensor_dict(rt)})
+
+    async def _on_rx(self, e: dict):
+        """RX-log firehose. No mesh lock / I/O here: read-only + broadcast."""
+        snr, rssi, hops = e.get("snr"), e.get("rssi"), e.get("hops")
+        full = ""
+        adv = e.get("adv_key")
+        if adv:
+            rt = self._find(str(adv).lower()[:12])
+            if rt:
+                full = rt.contact.get("public_key") or ""
+                rt.status.last_hop = {"rssi": rssi, "snr": snr, "route": e.get("route"),
+                                      "hops": hops, "at": e.get("at"), "src": "advert"}
+                await self._broadcast({"kind": "event", "pubkey": full, "event": "advert",
+                                       "detail": f"advert heard \u00b7 SNR {snr} \u00b7 {hops}h",
+                                       "cat": "signal"})
+                await self._broadcast({"kind": "sensor", "sensor": self._sensor_dict(rt)})
+        await self._broadcast({"kind": "event", "pubkey": full, "event": "rx",
+                               "detail": f"{e.get('ptype')} \u00b7 SNR {snr} \u00b7 RSSI {rssi} \u00b7 {e.get('route')} {hops}h",
+                               "cat": "signal", "live": True})
 
     # ---- commands (HA buttons + UI actions) ---- #
     async def _on_command(self, pub: str, action: str, payload: str = ""):
@@ -299,15 +355,22 @@ class BridgeManager:
             cfgmod.save_config(self.cfg)
             full = rt.contact.get("public_key") if rt.contact else rt.cfg.pubkey
             if paused:
+                # Log the stop as a request -> reply pair, like subscribe/poll.
+                await self._broadcast({"kind": "event", "pubkey": full,
+                                       "event": "unsubscribe", "detail": "stop requested"})
+                ack = None
                 if rt.status.subscribed and rt.contact:
-                    await self.mesh.unsubscribe(rt.contact)
+                    ack = await self.mesh.unsubscribe(rt.contact)
                 rt.status.subscribed = False
                 rt.status.expires_at = None
+                rt.status.subscribed_at = None
+                rt.status.next_renewal_at = None
                 if self.ha:
                     self.ha.publish_sub_state(full, False)
                     self.ha.publish_diag(full, rt.status)
-                await self._broadcast({"kind": "event", "pubkey": full,
-                                       "event": "paused", "detail": "subscription off"})
+                await self._broadcast({"kind": "event", "pubkey": full, "event": "unsubscribed",
+                                       "detail": ("confirmed by node · paused" if ack
+                                                  else "no reply · will lapse on its own · paused")})
             else:
                 if self.ha:
                     self.ha.publish_sub_state(full, True)
@@ -319,10 +382,10 @@ class BridgeManager:
                             pw = cfgmod.resolve_secret(rt.cfg.password_ref)
                             rt.status.logged_in = await self.mesh.login(rt.contact, pw or "", region=rt.cfg.region)
                         if rt.status.logged_in:
-                            res = await self.mesh.subscribe(rt.contact, rt.cfg)
+                            res = await self.mesh.subscribe(rt.contact, _eff_cfg(rt.cfg))
                             rt.status.subscribed = True
                             rt.status.scope = res.get("scope")
-                            rt.status.expires_at = time.time() + res.get("expiry_secs", rt.cfg.duration_secs)
+                            self._set_lease(rt, time.time(), res)
                             if self.ha:
                                 self.ha.publish_diag(full, rt.status)
                             await self._emit_subscribed(rt)
@@ -349,8 +412,20 @@ class BridgeManager:
             self.companion = LinkStatus(False, str(e))
             log.debug("companion reconnect failed: %s", e)
 
-    def _schedule_retry(self, rt: SensorRuntime, now: float):
-        rt.next_retry = now + rt.backoff
+    def _set_lease(self, rt: SensorRuntime, now: float, res: dict):
+        """Record a granted/renewed subscription: subscribed_at, expires_at, next_renewal_at together."""
+        st = rt.status
+        st.subscribed_at = now
+        st.expires_at = now + res.get("expiry_secs", effective_duration(rt.cfg.duration_secs))
+        st.next_renewal_at = st.expires_at - renewal_lead(rt.cfg.duration_secs)
+
+    def _schedule_retry(self, rt: SensorRuntime, now: float, deadline: Optional[float] = None):
+        delay = rt.backoff
+        if deadline is not None and deadline > now:
+            # failed inside the renewal window: keep room for another attempt
+            # before expiry (the loop ticks every 60 s, so never schedule below that).
+            delay = max(60, min(delay, (deadline - now) / 2))
+        rt.next_retry = now + delay
         rt.backoff = min(rt.backoff * 2, 900)   # exponential backoff, cap 15 min
 
     async def _renewal_loop(self):
@@ -373,6 +448,18 @@ class BridgeManager:
             return
         now = time.time()
         for rt in list(self.sensors.values()):
+            tu = rt.cfg.track_until
+            if tu and not rt.cfg.paused and now >= tu:      # tracking window elapsed
+                try:
+                    full = rt.contact.get("public_key") if rt.contact else rt.cfg.pubkey
+                    await self._broadcast({"kind": "event", "pubkey": full, "event": "tracking_ended",
+                                           "detail": "tracking window elapsed · auto-paused", "cat": "control"})
+                    await self.set_paused(full, True)       # takes rt.lock itself; we hold none
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    log.debug("auto-stop %s failed: %s", rt.status.name, e)
+                continue
             try:
                 await self._renew_one(rt, now)
             except asyncio.CancelledError:
@@ -401,10 +488,10 @@ class BridgeManager:
                     pw = cfgmod.resolve_secret(rt.cfg.password_ref)
                     if await self.mesh.login(rt.contact, pw or "", region=rt.cfg.region):
                         rt.status.logged_in = True
-                        res = await self.mesh.subscribe(rt.contact, rt.cfg)
+                        res = await self.mesh.subscribe(rt.contact, _eff_cfg(rt.cfg))
                         rt.status.subscribed = True
                         rt.status.scope = res.get("scope")
-                        rt.status.expires_at = now + res.get("expiry_secs", rt.cfg.duration_secs)
+                        self._set_lease(rt, now, res)
                         if self.ha:
                             self.ha.publish_discovery(full, rt.status.name,
                                                       [w.type_key for w in rt.cfg.watches])
@@ -425,11 +512,11 @@ class BridgeManager:
             # subscribed — renew before expiry
             if not rt.status.expires_at:
                 return
-            if now <= rt.status.expires_at - max(120, rt.cfg.duration_secs * 0.2):
+            if now <= rt.status.expires_at - renewal_lead(rt.cfg.duration_secs):
                 return
             try:
-                res = await self.mesh.subscribe(rt.contact, rt.cfg)
-                rt.status.expires_at = now + res.get("expiry_secs", rt.cfg.duration_secs)
+                res = await self.mesh.subscribe(rt.contact, _eff_cfg(rt.cfg))
+                self._set_lease(rt, now, res)
                 if self.ha:
                     self.ha.publish_diag(full, rt.status)
                 log.info("renewed subscription for %s", rt.status.name)
@@ -441,8 +528,8 @@ class BridgeManager:
                 relogged = await self.mesh.login(rt.contact, pw or "", region=rt.cfg.region)
                 if relogged:
                     try:
-                        res = await self.mesh.subscribe(rt.contact, rt.cfg)
-                        rt.status.expires_at = now + res.get("expiry_secs", rt.cfg.duration_secs)
+                        res = await self.mesh.subscribe(rt.contact, _eff_cfg(rt.cfg))
+                        self._set_lease(rt, now, res)
                         if self.ha:
                             self.ha.publish_diag(full, rt.status)
                         await self._mark_reachable(rt, True)
@@ -451,7 +538,8 @@ class BridgeManager:
                         pass
                 # couldn't renew — drop to re-setup path with backoff
                 rt.status.subscribed = False
-                self._schedule_retry(rt, now)
+                rt.backoff = 60    # renewal failure: retry soon, not at an inherited long backoff
+                self._schedule_retry(rt, now, deadline=rt.status.expires_at)
                 await self._mark_reachable(rt, False)
 
     # ---- API surface ---- #
@@ -478,7 +566,7 @@ class BridgeManager:
         cfgmod.save_config(self.cfg)
         return True
 
-    async def set_watches(self, pub: str, watches, region=None):
+    async def set_watches(self, pub: str, watches, region=None, duration_secs=None, track_until=_UNSET):
         rt = self._find(pub)
         if not rt:
             return
@@ -487,15 +575,19 @@ class BridgeManager:
             rt.cfg.watches = watches
             if region is not None:
                 rt.cfg.region = region.strip()
+            if duration_secs is not None:
+                rt.cfg.duration_secs = effective_duration(duration_secs)
+            if track_until is not _UNSET:                  # None clears the window
+                rt.cfg.track_until = track_until
             rt.status.budget_used = lpp.budget_used([w.type_key for w in watches])
             cfgmod.save_config(self.cfg)
             full = rt.contact.get("public_key") if rt.contact else rt.cfg.pubkey
             # Re-subscribe over the mesh unless paused (then just persist + refresh HA).
             if rt.contact and not rt.cfg.paused:
-                res = await self.mesh.subscribe(rt.contact, rt.cfg)
+                res = await self.mesh.subscribe(rt.contact, _eff_cfg(rt.cfg))
                 rt.status.subscribed = True
                 rt.status.scope = res.get("scope")
-                rt.status.expires_at = time.time() + res.get("expiry_secs", rt.cfg.duration_secs)
+                self._set_lease(rt, time.time(), res)
             if self.ha and rt.contact:
                 self.ha.publish_discovery(full, rt.status.name, [w.type_key for w in watches])
                 self._publish_controls(full, rt)
@@ -507,7 +599,14 @@ class BridgeManager:
             detail = (f"re-subscribed · {trg}" if resub else f"saved (paused) · {trg}")
             if region is not None:
                 detail += f" · region {rt.cfg.region or 'default'}"
+            if duration_secs is not None:
+                detail += f" · lease {rt.cfg.duration_secs}s"
+            if track_until is not _UNSET:
+                detail += (" · tracking indefinitely" if track_until is None else
+                           " · track until " + time.strftime("%Y-%m-%d %H:%M", time.localtime(track_until)))
             await self._broadcast({"kind": "event", "pubkey": full, "event": "subscribe", "detail": detail})
+            if resub and rt.status.subscribed:
+                await self._emit_subscribed(rt)
             await self._broadcast({"kind": "sensor", "sensor": self._sensor_dict(rt)})
 
     async def set_region(self, pub: str, region: str) -> bool:
@@ -524,14 +623,16 @@ class BridgeManager:
                 self.ha.publish_region_state(full, rt.cfg.region)
             if rt.contact and not rt.cfg.paused:
                 try:
-                    res = await self.mesh.subscribe(rt.contact, rt.cfg)
+                    res = await self.mesh.subscribe(rt.contact, _eff_cfg(rt.cfg))
                     rt.status.subscribed = True
                     rt.status.scope = res.get("scope")
-                    rt.status.expires_at = time.time() + res.get("expiry_secs", rt.cfg.duration_secs)
+                    self._set_lease(rt, time.time(), res)
                 except Exception as e:
                     log.warning("re-subscribe after region change failed for %s: %s", rt.status.name, e)
             await self._broadcast({"kind": "event", "pubkey": full, "event": "region",
                                    "detail": f"region → {rt.cfg.region or 'default'}"})
+            if rt.contact and not rt.cfg.paused and rt.status.subscribed:
+                await self._emit_subscribed(rt)
             await self._broadcast({"kind": "sensor", "sensor": self._sensor_dict(rt)})
         return True
 
@@ -552,14 +653,16 @@ class BridgeManager:
                 self.ha.publish_threshold_state(full, key, value)
             if rt.contact and not rt.cfg.paused:
                 try:
-                    res = await self.mesh.subscribe(rt.contact, rt.cfg)
-                    rt.status.expires_at = time.time() + res.get("expiry_secs", rt.cfg.duration_secs)
+                    res = await self.mesh.subscribe(rt.contact, _eff_cfg(rt.cfg))
+                    self._set_lease(rt, time.time(), res)
                 except Exception as e:
                     log.warning("re-subscribe after threshold change failed for %s: %s", rt.status.name, e)
             op = "move ≥" if key == "location" else "Δ ≥"
             resub = bool(rt.contact) and not rt.cfg.paused
             await self._broadcast({"kind": "event", "pubkey": full, "event": "threshold",
                                    "detail": f"{key} {op} {value:g}" + (" · re-subscribed" if resub else " · saved (paused)")})
+            if resub and rt.status.subscribed:
+                await self._emit_subscribed(rt)
             await self._broadcast({"kind": "sensor", "sensor": self._sensor_dict(rt)})
         return True
 
@@ -666,7 +769,10 @@ class BridgeManager:
     async def _broadcast(self, ev: dict):
         # Persist outgoing/control events (poll, subscribe, region, paused…) so the
         # per-node event log survives reloads — readings go to the readings table.
-        if ev.get("kind") == "event" and ev.get("pubkey"):
+        if ev.get("kind") == "event":
+            ev.setdefault("cat", "control")
+        live = ev.get("cat") == "signal" and ev.get("event") == "rx"   # firehose: never persisted
+        if ev.get("kind") == "event" and ev.get("pubkey") and not live:
             try:
                 self.history.record_event(ev["pubkey"], ev.get("event", ""), ev.get("detail", ""))
             except Exception:
@@ -693,6 +799,11 @@ class BridgeManager:
         d["watches"] = [{"type_key": w.type_key, "threshold": w.threshold} for w in rt.cfg.watches]
         d["role"] = rt.cfg.role
         d["region"] = rt.cfg.region
+        d["track_until"] = rt.cfg.track_until
+        d["duration_secs"] = rt.cfg.duration_secs
+        # a fix we haven't re-confirmed for ~2 read-cycles is "unknown", not "ok"
+        if d.get("gps_fix") and rt.last_fix_at and time.time() - rt.last_fix_at > GPS_FIX_WINDOW:
+            d["gps_fix"] = None
         return d
 
     @staticmethod

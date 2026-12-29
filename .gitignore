@@ -17,3 +17,5 @@ __pycache__/
 .DS_Store
 screenshots/
 design-prototype/
+DEV_LOCAL.md
+*.local.md

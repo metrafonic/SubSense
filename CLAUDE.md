@@ -6,7 +6,10 @@ republishes it to **Home Assistant** over **MQTT Discovery**, configured from a 
 
 **Read the docs before changing behaviour:** `docs/design-principles.md` (the rules this project is
 built to — push-first, polling-only-when-deliberate, honesty over feature-theater, companion-agnostic,
-KISS) and `docs/meshcore-sensor-push-protocol.md` (the wire protocol).
+KISS), `docs/meshcore-sensor-push-protocol.md` (the wire protocol), and
+`docs/sensor-link-behavior-and-timeouts.md` (measured round-trips, offline/out-of-range &
+expiry behaviour, multi-hop timeout scaling, and the recommended timeouts — read this before
+touching renewal/timeout logic).
 
 ## Layout
 - `backend/subsense/`

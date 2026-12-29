@@ -30,6 +30,7 @@ async def main():
         console_html = await page.inner_text(".main")
         check("console: node telemetry card present", NODE in console_html)
         check("console: no 'Add node' button here", "Add node" not in console_html)
+        check("console: companion radio reads 'last packet (any node)'", "last packet (any node)" in strip)
         await page.screenshot(path=f"{SHOTS}/pw_console.png")
 
         # 2. Nodes is a compact glance list, distinct from Console
@@ -42,13 +43,16 @@ async def main():
         await page.screenshot(path=f"{SHOTS}/pw_nodes.png")
 
         # 2b. Opening a node shows the detail page: readout, trends, events
-        await page.click('.nrow')
-        await page.wait_for_selector('.trends, .sechead', timeout=8000)
-        await page.wait_for_timeout(700)
-        detail = await page.inner_text(".main")
-        check("node detail: subscription + trends + events",
-              "subscribed" in detail and "Trends" in detail and "Events" in detail and "Edit watches" in detail)
-        await page.screenshot(path=f"{SHOTS}/pw_nodedetail.png")
+        try:
+            await page.click('.nrow', timeout=5000)
+            await page.wait_for_selector('.trends, .sechead', timeout=8000)
+            await page.wait_for_timeout(700)
+            detail = await page.inner_text(".main")
+            check("node detail: subscription + trends + events",
+                  "subscribed" in detail and "Trends" in detail and "Events" in detail and "Edit watches" in detail)
+            await page.screenshot(path=f"{SHOTS}/pw_nodedetail.png")
+        except Exception as e:
+            check("node detail: subscription + trends + events", False, "no node row: " + str(e)[:40])
         await page.click('.nav a[data-v="sensors"]')
         await page.wait_for_timeout(400)
 
@@ -78,6 +82,8 @@ async def main():
         check("add modal: budget meter (x / 14 bytes)", "/ 14 bytes" in modal)
         check("add modal: role + watch + add&subscribe",
               "Admin" in modal and "Read-only" in modal and "Add & subscribe" in modal)
+        check("add modal: location watch shows noise-floor hint (Below ~25 m)",
+              "Below ~25 m" in modal and await page.locator(".modal .thr").count() >= 1)
         await page.screenshot(path=f"{SHOTS}/pw_add.png")
         await page.keyboard.press("Escape")
         await page.wait_for_timeout(300)

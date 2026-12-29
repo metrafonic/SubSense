@@ -16,6 +16,9 @@ Transport = Literal["serial", "ble", "tcp"]
 Role = Literal["admin", "readonly"]
 Provenance = Literal["push", "poll", "path"]
 
+MAX_DURATION_SECS = 65535 # firmware timeout_secs is 2 bytes (~18.2 h)
+MIN_DURATION_SECS = 600   # shortest subscription lease we will request (doc §3/§6)
+
 
 # ----------------------------- config ------------------------------------- #
 @dataclass
@@ -58,6 +61,7 @@ class SensorConfig:
     watches: list[Watch] = field(default_factory=list)
     duration_secs: int = 3600              # subscription lifetime; renewed before expiry
     enabled: bool = True
+    track_until: Optional[float] = None    # epoch s: auto-pause when this passes (None = indefinite)
     paused: bool = False                   # user turned the subscription off (no 24/7 push)
     region: str = ""                       # flood scope for this node's traffic ("" = companion default)
 
@@ -74,6 +78,9 @@ class AppConfig:
     mqtt: MqttConfig = field(default_factory=MqttConfig)
     sensors: list[SensorConfig] = field(default_factory=list)
     web_auth: WebAuthConfig = field(default_factory=WebAuthConfig)
+    default_region: str = ""                             # pre-fill for new subscriptions
+    default_duration_secs: int = 3600                    # default lease length
+    default_track_window_hours: Optional[float] = None   # default tracking window (None = indefinite)
     version: int = 1
 
     def to_dict(self) -> dict:
@@ -90,6 +97,9 @@ class AppConfig:
             s = {**s, "watches": watches}
             sensors.append(SensorConfig(**s))
         return cls(companion=comp, mqtt=mqtt, sensors=sensors, web_auth=web,
+                   default_region=d.get("default_region", ""),
+                   default_duration_secs=d.get("default_duration_secs", 3600),
+                   default_track_window_hours=d.get("default_track_window_hours"),
                    version=d.get("version", 1))
 
 
@@ -124,10 +134,15 @@ class SensorStatus:
     logged_in: bool = False
     subscribed: bool = False
     paused: bool = False                    # subscription turned off by the user
+    track_until: Optional[float] = None     # tracking window end (epoch s) or None
+    duration_secs: int = 3600               # lease length
     reachable: bool = True                  # last mesh round-trips succeeded (not out of range)
     unreachable_since: Optional[float] = None
     scope: Optional[str] = None
     expires_at: Optional[float] = None     # subscription expiry
+    subscribed_at: Optional[float] = None  # when the current lease was granted/renewed
+    next_renewal_at: Optional[float] = None  # expires_at - renewal lead
+    gps_fix: Optional[bool] = None         # True/False from location 0,0 check; None = never seen
     last_heard: Optional[float] = None
     last_source: Optional[Provenance] = None
     path_known: bool = False
@@ -135,5 +150,6 @@ class SensorStatus:
     snr: Optional[float] = None
     hops: Optional[int] = None
     route: Optional[str] = None
+    last_hop: Optional[dict] = None         # {rssi,snr,route,hops,at,src: advert|push}
     budget_used: int = 0                    # min_deltas bytes in use (of 14)
     last_readings: list = field(default_factory=list)   # decoded values for the UI

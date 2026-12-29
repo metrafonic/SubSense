@@ -15,7 +15,7 @@ from pydantic import BaseModel
 
 from . import auth, config as cfgmod, lpp
 from .manager import BridgeManager
-from .models import (AppConfig, CompanionConfig, MqttConfig, SensorConfig, Watch)
+from .models import (MAX_DURATION_SECS, MIN_DURATION_SECS, AppConfig, CompanionConfig, MqttConfig, SensorConfig, Watch)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("subsense")
@@ -129,6 +129,33 @@ async def put_connections(body: ConnBody):
     return {"ok": True, "status": manager.status()}
 
 
+class DefaultsBody(BaseModel):
+    default_region: str = ""
+    default_duration_secs: int = 3600
+    default_track_window_hours: Optional[float] = None
+
+
+@app.get("/api/settings", dependencies=[Depends(require_auth)])
+def get_settings():
+    c = manager.cfg
+    return {"default_region": c.default_region,
+            "default_duration_secs": c.default_duration_secs,
+            "default_track_window_hours": c.default_track_window_hours}
+
+
+@app.put("/api/settings", dependencies=[Depends(require_auth)])
+def put_settings(body: DefaultsBody):
+    if not (MIN_DURATION_SECS <= body.default_duration_secs <= MAX_DURATION_SECS):
+        raise HTTPException(400, f"default lease must be {MIN_DURATION_SECS} s–{MAX_DURATION_SECS} s (10 min–18.2 h)")
+    if body.default_track_window_hours is not None and body.default_track_window_hours <= 0:
+        raise HTTPException(400, "default tracking window must be positive hours, or null for indefinite")
+    manager.cfg.default_region = body.default_region.strip()
+    manager.cfg.default_duration_secs = body.default_duration_secs
+    manager.cfg.default_track_window_hours = body.default_track_window_hours
+    cfgmod.save_config(manager.cfg)
+    return {"ok": True}
+
+
 @app.post("/api/connections/test/companion", dependencies=[Depends(require_auth)])
 async def test_companion(body: dict):
     return await manager.test_companion(CompanionConfig(**body))
@@ -147,6 +174,17 @@ async def contacts():
     return await manager.list_contacts()
 
 
+def _check_lease(v):
+    if v is not None and not (MIN_DURATION_SECS <= v <= MAX_DURATION_SECS):
+        raise HTTPException(400, f"lease must be {MIN_DURATION_SECS} s–{MAX_DURATION_SECS} s (10 min–18.2 h)")
+
+
+def _check_track_until(v):
+    import time as _t
+    if v is not None and v <= _t.time():
+        raise HTTPException(400, "tracking window end must be in the future")
+
+
 class SensorBody(BaseModel):
     pubkey: str
     name: str = ""
@@ -155,6 +193,7 @@ class SensorBody(BaseModel):
     duration_secs: int = 3600
     watches: list[dict] = []
     region: str = ""
+    track_until: Optional[float] = None
 
 
 @app.post("/api/sensors", dependencies=[Depends(require_auth)])
@@ -163,6 +202,8 @@ async def add_sensor(body: SensorBody):
     if not re.fullmatch(r"[0-9a-fA-F]{64}", (body.pubkey or "").strip()):
         raise HTTPException(400, "pubkey must be 64 hex characters")
     body.pubkey = body.pubkey.strip().lower()
+    _check_lease(body.duration_secs)
+    _check_track_until(body.track_until)
     watches = [Watch(**w) for w in body.watches]
     keys = [w.type_key for w in watches]
     if lpp.budget_used(keys) > lpp.MIN_DELTAS_MAX:
@@ -172,7 +213,7 @@ async def add_sensor(body: SensorBody):
     ref = cfgmod.set_secret(f"sensor_{body.pubkey[:12]}", body.password) if body.password else ""
     sc = SensorConfig(pubkey=body.pubkey, name=body.name, role=body.role,
                       password_ref=ref, watches=watches, duration_secs=body.duration_secs,
-                      region=body.region.strip())
+                      track_until=body.track_until, region=body.region.strip())
     try:
         await manager.add_sensor(sc)
     except Exception as e:
@@ -190,6 +231,8 @@ async def del_sensor(pub: str):
 class WatchesBody(BaseModel):
     watches: list[dict]
     region: str | None = None
+    duration_secs: Optional[int] = None
+    track_until: Optional[float] = None
 
 
 @app.put("/api/sensors/{pub}/watches", dependencies=[Depends(require_auth)])
@@ -197,8 +240,13 @@ async def set_watches(pub: str, body: WatchesBody):
     watches = [Watch(**w) for w in body.watches]
     if lpp.budget_used([w.type_key for w in watches]) > lpp.MIN_DELTAS_MAX:
         raise HTTPException(400, f"watch set exceeds the {lpp.MIN_DELTAS_MAX}-byte subscription")
+    _check_lease(body.duration_secs)
+    _check_track_until(body.track_until)
+    from .manager import _UNSET
+    tu = body.track_until if "track_until" in body.model_fields_set else _UNSET
     try:
-        await manager.set_watches(pub, watches, region=body.region)
+        await manager.set_watches(pub, watches, region=body.region,
+                                  duration_secs=body.duration_secs, track_until=tu)
     except Exception as e:
         raise HTTPException(400, str(e))
     return {"ok": True}

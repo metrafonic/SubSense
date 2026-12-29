@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
+from collections import deque
 from typing import Awaitable, Callable, Optional
 
 from meshcore import MeshCore
@@ -22,6 +24,17 @@ from .models import CompanionConfig, SensorConfig, Reading
 log = logging.getLogger("subsense.mesh")
 
 TELEM_CHANNEL_SELF = 1
+WAIT_FLOOR_S = 12.0        # min reply wait for login/subscribe (small, fast replies)
+WAIT_CEIL_DIRECT_S = 20.0  # known path (out_path_len >= 0)
+WAIT_CEIL_FLOOD_S = 25.0   # flood / unknown path
+# A telemetry (poll) reply carries the FULL LPP snapshot — it is larger and
+# slower to relay than a login/subscribe ack, and the companion's suggested_timeout
+# underestimates it. Field experience over flood: 25-50 s. Poll gets its own budget.
+POLL_FLOOR_S = 25.0
+POLL_CEIL_S = 50.0
+RETRY_BACKOFF_S = 2        # inter-attempt backoff (lock released)
+RxCb = Callable[[dict], Awaitable[None]]
+PUSH_CORR_WINDOW_S = 3.0   # an RX-log row this close to a push is taken as its last hop
 ReadingCb = Callable[[str, list[Reading]], Awaitable[None]]   # (pubkey_prefix, readings)
 
 
@@ -34,9 +47,14 @@ class MeshcoreClient:
         self.mc: Optional[MeshCore] = None
         self._lock = asyncio.Lock()
         self._on_readings = on_readings
+        self.on_rx: Optional[RxCb] = None    # set by the manager (raw RX-log firehose)
+        self._recent_rx: deque = deque(maxlen=32)
+        self._advert_rx: dict = {}           # adv_key[:12] -> last RX entry for that advert
         self.self_info: dict = {}
         self.connected = False
         self._last_push: dict = {}   # pubkey_pre -> last push timestamp (flood-dup guard)
+        self._sent_ms: Optional[int] = None   # latest MSG_SENT.suggested_timeout (ms)
+        self._suggested: dict = {}   # pubkey_pre(12) -> last suggested_timeout seconds
 
     # ---- connection ---- #
     async def connect(self, c: CompanionConfig) -> dict:
@@ -56,6 +74,8 @@ class MeshcoreClient:
         self.connected = True
         mc.subscribe(EventType.PUSHED_TELEMETRY, self._on_push)
         mc.subscribe(EventType.TELEMETRY_RESPONSE, self._on_poll_response)
+        mc.subscribe(EventType.MSG_SENT, self._on_msg_sent)
+        mc.subscribe(EventType.RX_LOG_DATA, self._on_rx_log)
         try:
             ev = await self.mc.commands.send_device_query()
             dq = getattr(ev, "payload", ev) or {}
@@ -141,6 +161,38 @@ class MeshcoreClient:
         except Exception as e:
             log.warning("set_flood_scope(%r) failed: %s", region, e)
 
+    # ---- adaptive reply wait ---- #
+    async def _on_msg_sent(self, event):
+        ms = (event.payload or {}).get("suggested_timeout")
+        if isinstance(ms, (int, float)) and ms > 0:
+            self._sent_ms = int(ms)
+
+    @staticmethod
+    def _key(contact: dict) -> str:
+        return str(contact.get("public_key", "")).lower()[:12]
+
+    def _wait_for(self, contact: dict, suggested_s: Optional[float] = None,
+                  poll: bool = False) -> float:
+        """clamp(suggested, floor, ceil). login/subscribe: floor 12 s, ceil 20 s
+        direct / 25 s flood. poll (telemetry data reply, slower): floor 25 s,
+        ceil 50 s — the companion's suggested_timeout underestimates the full
+        snapshot reply. Falls back to the floor when no suggested_timeout."""
+        if suggested_s is None:
+            suggested_s = self._suggested.get(self._key(contact))
+        opl = contact.get("out_path_len")
+        if poll:
+            floor, ceil = POLL_FLOOR_S, POLL_CEIL_S
+        else:
+            floor = WAIT_FLOOR_S
+            ceil = WAIT_CEIL_DIRECT_S if isinstance(opl, int) and opl >= 0 else WAIT_CEIL_FLOOD_S
+        if not suggested_s or suggested_s <= 0:
+            return floor
+        return max(floor, min(float(suggested_s), ceil))
+
+    def _remember_suggested(self, contact: dict, ms: Optional[int]):
+        if ms and ms > 0:
+            self._suggested[self._key(contact)] = ms / 800.0   # lib's binary-req scale
+
     # ---- login / subscribe / poll / path ---- #
     async def login(self, contact: dict, password: str, timeout: int = 15, region: str = "") -> bool:
         """Login over the mesh. Retries, since the node may be mid-duty-cycle or
@@ -149,12 +201,16 @@ class MeshcoreClient:
         for attempt in range(1, 4):
             async with self._lock:   # hold only for the exchange, not the backoff
                 await self._apply_scope(region)
-                await self.mc.commands.send_login(contact, password)
-                res = await self.mc.wait_for_event(EventType.LOGIN_SUCCESS, filt, timeout=timeout)
+                sent = await self.mc.commands.send_login(contact, password)
+                sp = getattr(sent, "payload", None)
+                ms = sp.get("suggested_timeout") if isinstance(sp, dict) else None
+                self._remember_suggested(contact, ms)
+                wait = self._wait_for(contact, ms / 800.0 if ms else None)
+                res = await self.mc.wait_for_event(EventType.LOGIN_SUCCESS, filt, timeout=wait)
             if res is not None:
                 return True
             log.warning("login no reply (attempt %d/3)", attempt)
-            await asyncio.sleep(2)
+            await asyncio.sleep(RETRY_BACKOFF_S)
         return False
 
     async def subscribe(self, contact: dict, sensor: SensorConfig) -> dict:
@@ -179,21 +235,28 @@ class MeshcoreClient:
         for attempt in range(3):
             async with self._lock:   # released between attempts (and the backoff)
                 await self._apply_scope(sensor.region)
+                wait = self._wait_for(contact)
+                self._sent_ms = None
                 res = await self.mc.commands.telemetry_subscribe(
-                    contact, sensor.duration_secs, min_deltas, timeout=40, min_timeout=15)
+                    contact, sensor.duration_secs, min_deltas, timeout=wait, min_timeout=WAIT_FLOOR_S)
+                self._remember_suggested(contact, self._sent_ms)
             if res and res.get("expiry_secs", 0) > 0:
                 return res
             if res is None:
-                await asyncio.sleep(3)
+                await asyncio.sleep(RETRY_BACKOFF_S)
                 continue
             raise MeshcoreError("node refused the subscription (check login / role)")
         raise MeshcoreError("no reply to subscribe after retries")
 
     async def unsubscribe(self, contact: dict) -> bool:
+        """Returns True only if the node acknowledged (so the UI can log a real
+        'confirmed' reply); None/timeout -> False. Uses the adaptive wait so a
+        flood ack isn't cut off at a too-short fixed timeout."""
         async with self._lock:
             try:
-                await asyncio.wait_for(self.mc.commands.req_unsubscribe_sync(contact), timeout=12)
-                return True
+                r = await self.mc.commands.req_unsubscribe_sync(
+                    contact, timeout=self._wait_for(contact), min_timeout=WAIT_FLOOR_S)
+                return bool(r)
             except Exception:
                 return False
 
@@ -201,7 +264,11 @@ class MeshcoreClient:
         """Explicit, user-initiated telemetry request (a poll)."""
         async with self._lock:
             await self._apply_scope(region)
-            lpp_list = await self.mc.commands.req_telemetry_sync(contact, timeout=40, min_timeout=15)
+            wait = self._wait_for(contact, poll=True)
+            self._sent_ms = None
+            lpp_list = await self.mc.commands.req_telemetry_sync(
+                contact, timeout=wait, min_timeout=POLL_FLOOR_S)
+            self._remember_suggested(contact, self._sent_ms)
         pub = contact.get("public_key", "")
         return self._readings_from_lpp(lpp_list or [], "poll", pub, contact)
 
@@ -244,6 +311,43 @@ class MeshcoreClient:
         if self._on_readings and readings:
             await self._on_readings(pub, readings)
 
+    async def _on_rx_log(self, event):
+        """RX-log row for every RF packet the companion hears. Event callback:
+        never takes the mesh lock or does mesh I/O — ring + callback only."""
+        p = event.payload or {}
+        rt = p.get("route_type")
+        entry = {
+            "at": p.get("recv_time") or int(time.time()),
+            "snr": p.get("snr"), "rssi": p.get("rssi"),
+            # route_type: 0/1 = (transport-)flood, 2/3 = direct (meshcore ROUTE_TYPE_*);
+            # route_typename is kept for display.
+            "route": "direct" if rt in (2, 3) else "flood",
+            "route_name": p.get("route_typename"),
+            "hops": p.get("path_len"),
+            "ptype": p.get("payload_typename"),
+            "path": p.get("path"),
+            "adv_key": p.get("adv_key"),
+            "adv_name": p.get("adv_name"),
+        }
+        self._recent_rx.append(entry)
+        if entry["adv_key"]:
+            self._advert_rx[str(entry["adv_key"]).lower()[:12]] = entry
+        if self.on_rx:
+            try:
+                await self.on_rx(entry)
+            except Exception as e:  # pragma: no cover
+                log.debug("on_rx failed: %s", e)
+
+    def last_hop_for_push(self, pubkey_pre: str, now: float) -> Optional[dict]:
+        """Most recent RX-log row within ~3 s of `now`, as the last-hop signal of
+        a push that just arrived (pushes themselves carry no signal). Heuristic:
+        encrypted payloads have no sender id, so this is the latest packet heard."""
+        for e in reversed(self._recent_rx):
+            if abs(now - (e.get("at") or 0)) <= PUSH_CORR_WINDOW_S:
+                return {"rssi": e["rssi"], "snr": e["snr"], "route": e["route"],
+                        "hops": e["hops"], "at": e["at"]}
+        return None
+
     async def _on_poll_response(self, event):
         # No-op: a poll goes through req_telemetry_sync, which returns the lpp
         # directly and is routed by poll(). Handling the event too would double
@@ -262,7 +366,7 @@ class MeshcoreClient:
                 type_key=key,
                 value=item.get("value"),
                 source=source,
-                at=(ts or __import__("time").time()),
+                at=(ts or time.time()),
                 hops=diag.get("hops"),
                 route=("direct" if diag.get("path_known") else "flood") if contact else None,
             ))
