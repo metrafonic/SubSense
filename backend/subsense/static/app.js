@@ -459,6 +459,8 @@ function nodeRow(s){
   if(loc) sum=`<span class="mono">${(+loc.value.latitude).toFixed(4)}, ${(+loc.value.longitude).toFixed(4)}</span>`;
   else if(metric){ const t=S.types.find(x=>x.key===metric.type_key)||{}; sum=`<span class="mono">${esc(fmtVal(metric.value))}${t.unit?' '+esc(t.unit):''}</span> <span class="nr-k">${esc(readingLabel(metric.type_key))}</span>`; }
   else sum=`<span class="nr-k">${paused?'paused':'waiting for a reading'}</span>`;
+  const bz=S.pending[pendKey(s.pubkey,"sub")];
+  if(bz) sum=`<span class="nr-pending"><span class="spin"></span>${esc(bz)}</span>`;   // subscribing… / pausing… / re-subscribing…
   const go=`location.hash='node/'+encodeURIComponent('${s.pubkey}')`;
   return `<div class="nrow" role="button" tabindex="0" onclick="${go}" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();${go}}">
     <span class="dot ${dotc}"></span>
