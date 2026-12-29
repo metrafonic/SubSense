@@ -1,0 +1,16 @@
+services:
+  subsense:
+    build: .
+    container_name: subsense
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/data            # config + secrets + state
+    environment:
+      - SUBSENSE_DATA=/data
+    restart: unless-stopped
+    # A TCP companion (e.g. openHop) needs nothing extra — just network.
+    # For a USB/serial companion, pass the device through:
+    # devices:
+    #   - "/dev/ttyACM0:/dev/ttyACM0"
+    # BLE companions are best run on the host, not in a container.

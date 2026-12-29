@@ -1,0 +1,19 @@
+# Keep the build context tiny and free of local state/secrets.
+**/.venv
+**/__pycache__
+**/*.pyc
+data/
+**/*.db
+**/*.sqlite*
+screenshots/
+design-prototype/
+docs/img/
+.git/
+.gitignore
+.dockerignore
+Dockerfile
+docker-compose.yml
+README.md
+CLAUDE.md
+.DS_Store
+backend/test_*.py
