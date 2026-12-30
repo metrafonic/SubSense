@@ -37,11 +37,13 @@ class SensorRuntime:
         self.backoff: int = 60               # current retry interval, grows to a cap
         self.last_fix_at: Optional[float] = None   # last non-0,0 location seen
         self.last_advert_at: float = 0.0     # throttle: collapse one advert's flood echoes
+        self.last_recover_at: float = 0.0    # throttle WI-4 advert-triggered re-subscribes
 
 
 GPS_FIX_WINDOW = 1800.0   # ~2 read-cycles; a fix older than this reads as "unknown"
 ADVERT_LOG_THROTTLE_S = 30.0   # one flood advert reaches us by several paths within seconds;
                                # persist the strongest once per window, show the rest live-only
+RECOVER_THROTTLE_S = 120.0     # WI-4: at most one advert-triggered re-subscribe per node / window
 
 
 def effective_duration(duration_secs: int) -> int:
@@ -292,6 +294,45 @@ class BridgeManager:
                                "last_hop": rt.status.last_hop,
                                "status": self._sensor_dict(rt)})
 
+    def _should_recover(self, rt: SensorRuntime, at: float) -> bool:
+        """WI-4: we just heard an advert (so the node is alive and SOME path exists),
+        but our commands are failing on the cached path. Force a re-subscribe if we
+        believe it should be subscribed, it is command-unreachable, not paused, and we
+        have not already tried within the window. (Pure decision — unit-tested.)"""
+        return bool(rt.status.subscribed and rt.status.reachable is False
+                    and not rt.cfg.paused
+                    and (at - rt.last_recover_at) > RECOVER_THROTTLE_S)
+
+    async def _recover(self, rt: SensorRuntime):
+        """Re-login + re-subscribe NOW, over whatever path the advert taught, instead
+        of waiting for the renewal timer (which can be hours out on a long lease). Marks
+        the lease assumed again (expiry cleared) so the next real push re-confirms it."""
+        if rt.cfg.paused or not rt.contact:
+            return
+        async with rt.lock:
+            if rt.cfg.paused:
+                return
+            full = rt.contact.get("public_key")
+            try:
+                pw = cfgmod.resolve_secret(rt.cfg.password_ref)
+                if not await self.mesh.login(rt.contact, pw or "", region=rt.cfg.region):
+                    return
+                rt.status.logged_in = True
+                res = await self.mesh.subscribe(rt.contact, _eff_cfg(rt.cfg))
+                rt.status.scope = res.get("scope")
+                rt.status.expires_at = None          # treat as a fresh grant -> assumed (WI-3)
+                self._set_lease(rt, time.time(), res)
+                rt.status.subscribed = True
+                rt.backoff, rt.next_retry = 60, 0.0
+                if self.ha:
+                    self.ha.publish_diag(full, rt.status)
+                await self._mark_reachable(rt, True)
+                await self._emit_subscribed(rt, "renewed")
+                await self._broadcast({"kind": "sensor", "sensor": self._sensor_dict(rt)})
+                log.info("recovered subscription for %s over a heard path", rt.status.name)
+            except Exception as e:
+                log.debug("recover %s failed: %s", rt.status.name, e)
+
     async def _on_rx(self, e: dict):
         """RX-log firehose. No mesh lock / I/O here: read-only + broadcast."""
         snr, rssi, hops = e.get("snr"), e.get("rssi"), e.get("hops")
@@ -319,6 +360,13 @@ class BridgeManager:
                     rt.last_advert_at = at
                     if self.ha:   # keep HA's last_heard (liveness) in step, once per window
                         self.ha.publish_diag(full, rt.status)
+                # WI-4: the advert proves a path exists — if commands are failing, force a
+                # re-subscribe over it now (no mesh I/O here; schedule it as a task).
+                if self._should_recover(rt, at):
+                    rt.last_recover_at = at
+                    await self._broadcast({"kind": "event", "pubkey": full, "event": "recovering",
+                                           "detail": "heard an advert — re-subscribing over it", "cat": "control"})
+                    asyncio.create_task(self._recover(rt))
                 await self._broadcast({"kind": "event", "pubkey": full, "event": "advert",
                                        "detail": "advertised" + (f" \u00b7 {hops}h" if hops is not None else ""),
                                        "cat": "signal", "live": echo, "hop_src": "advert",

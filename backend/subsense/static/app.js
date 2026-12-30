@@ -16,7 +16,7 @@ const IN_EVENTS=new Set(["subscribed","renewed","unsubscribed","online","offline
 // verb (Subscribe ↑ / Subscribe ↓), the ↑/↓ carries direction. Not a push/poll-only tag.
 const EV_LABEL={push:"Push",poll:"Poll",subscribe:"Subscribe",subscribed:"Subscribe",
   unsubscribe:"Unsubscribe",unsubscribed:"Unsubscribe",renewed:"Renew",paused:"Pause",
-  resumed:"Resume",rx:"RX",advert:"Advert",region:"Region",threshold:"Threshold",path:"Path",online:"Online",offline:"Offline"};
+  resumed:"Resume",rx:"RX",advert:"Advert",region:"Region",threshold:"Threshold",path:"Path",online:"Online",offline:"Offline",recovering:"Recover"};
 function evLabel(ev){ return EV_LABEL[ev] || (ev?ev.charAt(0).toUpperCase()+ev.slice(1):""); }
 // Live-view log categories (persisted). Signal (raw RX firehose) is off by default.
 const LOGCAT_TIPS={reading:"telemetry readings pushed or polled from nodes",control:"subscribe / renew / poll / path and other SubSense actions",
