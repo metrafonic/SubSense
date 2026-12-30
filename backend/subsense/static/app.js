@@ -32,8 +32,8 @@ const hopTipAdvert="Last hop from this node's own advert (its key is in the pack
 const hopTipPush="Approximate (\u2248): time-matched to the push within ~3 s. An encrypted push carries no sender id, so this may be a different packet the companion heard. Last hop only, not end-to-end.";
 const isApproxHop=h=>h&&h.src==='push';
 // The last-hop of any activity row — persisted (e.last_hop) or a live WS event whose
-// signal arrives flat (e.snr/e.rssi). Events that carry signal are adverts (exact).
-const evHop=e=>e.last_hop||((e.snr!=null||e.rssi!=null)?{snr:e.snr,rssi:e.rssi,route:e.route,hops:e.hops,src:'advert',at:e.at}:null);
+// signal arrives flat (e.snr/e.rssi). hop_src marks exact (advert) vs approx (reply).
+const evHop=e=>e.last_hop||((e.snr!=null||e.rssi!=null)?{snr:e.snr,rssi:e.rssi,route:e.route,hops:e.hops,src:e.hop_src||'advert',at:e.at}:null);
 const fmtDbm=v=>(v<0?"\u2212":"")+Math.abs(Math.round(v))+" dBm";
 function hopChip(h){ if(!h||(h.rssi==null&&h.snr==null)) return '';
   const approx=isApproxHop(h);
@@ -515,10 +515,11 @@ function eventLog(pubs, limit){
       const e={kind:'reading',pubkey:pub,at:g.at,readings:g.readings,scope:m[0],route:m[1],hops:m[2],last_hop};
       seen.add(keyOf(e)); out.push(e); });
     (h._events||[]).forEach(row=>{
-      // row = [ts,event,detail,snr,rssi,route,hops]: an observed event (advert) carries
-      // its own exact last-hop signal; control events have the trailing fields null.
+      // row = [ts,event,detail,snr,rssi,route,hops,hop_src]: an over-the-air event
+      // (advert = exact, subscribe/renew reply = approx) carries its own last-hop
+      // signal; control events have the trailing fields null.
       const snr=row[3], rssi=row[4];
-      const last_hop=(snr!=null||rssi!=null)?{snr,rssi,route:row[5],hops:row[6],src:'advert',at:row[0]}:null;
+      const last_hop=(snr!=null||rssi!=null)?{snr,rssi,route:row[5],hops:row[6],src:row[7]||'advert',at:row[0]}:null;
       const e={kind:'event',pubkey:pub,at:row[0],event:row[1],detail:row[2],last_hop};
       seen.add(keyOf(e)); out.push(e); });
   });

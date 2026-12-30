@@ -39,8 +39,8 @@ class History:
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS events("
             "pubkey TEXT NOT NULL, event TEXT, detail TEXT, ts REAL NOT NULL, "
-            "snr REAL, rssi INTEGER, route TEXT, hops INTEGER)")
-        for col in ("snr REAL", "rssi INTEGER", "route TEXT", "hops INTEGER"):
+            "snr REAL, rssi INTEGER, route TEXT, hops INTEGER, hop_src TEXT)")
+        for col in ("snr REAL", "rssi INTEGER", "route TEXT", "hops INTEGER", "hop_src TEXT"):
             try:   # migrate older DBs that predate the per-event signal columns
                 self.db.execute(f"ALTER TABLE events ADD COLUMN {col}")
             except Exception:
@@ -88,19 +88,20 @@ class History:
             self.db.commit()
 
     def record_event(self, pubkey: str, event: str, detail: str = "", ts=None,
-                     snr=None, rssi=None, route=None, hops=None) -> None:
+                     snr=None, rssi=None, route=None, hops=None, hop_src=None) -> None:
         """Persist one node event — a control action (poll, subscribe, region,
-        paused…) or an on-air observation (advert heard). An observed row carries
-        its own last-hop signal (snr/rssi/route/hops) so the log shows the RF
-        measurement with the event, no separate lookup."""
+        paused…) or an on-air observation (advert heard, subscribe confirmed). An
+        event that came back over the air carries its own last-hop signal
+        (snr/rssi/route/hops) and hop_src: 'advert' = exact (key in packet),
+        'push' = approx (time-matched to the reply). No separate lookup."""
         if not pubkey or not event:
             return
         rssi = int(rssi) if isinstance(rssi, (int, float)) and not isinstance(rssi, bool) else None
         with self._lock:
             self.db.execute(
-                "INSERT INTO events(pubkey,event,detail,ts,snr,rssi,route,hops) VALUES(?,?,?,?,?,?,?,?)",
+                "INSERT INTO events(pubkey,event,detail,ts,snr,rssi,route,hops,hop_src) VALUES(?,?,?,?,?,?,?,?,?)",
                 (str(pubkey).lower(), str(event), str(detail or ""),
-                 float(ts) if ts else time.time(), snr, rssi, route, hops))
+                 float(ts) if ts else time.time(), snr, rssi, route, hops, hop_src))
             self.db.commit()
 
     def query(self, pubkey: str, since: float, limit: int = 1000) -> dict:
@@ -115,7 +116,7 @@ class History:
                 "SELECT type_key,value,lat,lon,alt,ts,source,scope,route,hops,snr,rssi,hop_src FROM readings "
                 "WHERE pubkey LIKE ? AND ts>=? ORDER BY ts", (pref, since)).fetchall()
             evrows = self.db.execute(
-                "SELECT ts,event,detail,snr,rssi,route,hops FROM events "
+                "SELECT ts,event,detail,snr,rssi,route,hops,hop_src FROM events "
                 "WHERE pubkey LIKE ? AND ts>=? ORDER BY ts", (pref, since)).fetchall()
         out: dict = {}
         # per-push context + correlated last-hop signal, keyed by rounded ts
@@ -135,10 +136,10 @@ class History:
         if meta:
             out["_meta"] = meta
         if evrows:
-            # [ts,event,detail,snr,rssi,route,hops]: signal fields are appended, so
-            # an older client reading [0:3] still works.
-            out["_events"] = [[ts, ev, dt, snr, rssi, route, hops]
-                              for ts, ev, dt, snr, rssi, route, hops in evrows][-limit:]
+            # [ts,event,detail,snr,rssi,route,hops,hop_src]: signal fields are
+            # appended, so an older client reading [0:3] still works.
+            out["_events"] = [[ts, ev, dt, snr, rssi, route, hops, hs]
+                              for ts, ev, dt, snr, rssi, route, hops, hs in evrows][-limit:]
         return out
 
     def prune(self) -> None:

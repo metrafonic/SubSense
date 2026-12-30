@@ -302,7 +302,7 @@ class BridgeManager:
                     rt.last_advert_at = at
                 await self._broadcast({"kind": "event", "pubkey": full, "event": "advert",
                                        "detail": "advertised" + (f" \u00b7 {hops}h" if hops is not None else ""),
-                                       "cat": "signal", "live": echo,
+                                       "cat": "signal", "live": echo, "hop_src": "advert",
                                        "snr": snr, "rssi": rssi, "route": route, "hops": hops})
                 await self._broadcast({"kind": "sensor", "sensor": self._sensor_dict(rt)})
         await self._broadcast({"kind": "event", "pubkey": full, "event": "rx",
@@ -700,8 +700,15 @@ class BridgeManager:
         full = rt.contact.get("public_key") if rt.contact else rt.cfg.pubkey
         when = (datetime.datetime.fromtimestamp(rt.status.expires_at).strftime("%H:%M")
                 if rt.status.expires_at else "?")
+        # The confirmation is the node's own reply — a received RF frame — so it has
+        # a last hop. Correlate it like a push (±3 s, approx): no sender id, so this
+        # is the latest packet heard, not a keyed match.
+        lh = self.mesh.last_hop_for_push(full, time.time()) or {}
         await self._broadcast({"kind": "event", "pubkey": full, "event": event,
-                               "detail": f"confirmed by node · renews {when}"})
+                               "detail": f"confirmed by node · renews {when}",
+                               "snr": lh.get("snr"), "rssi": lh.get("rssi"),
+                               "route": lh.get("route"), "hops": lh.get("hops"),
+                               "hop_src": "push" if lh else None})
 
     async def _mark_reachable(self, rt: SensorRuntime, ok: bool):
         """Track reachability from mesh round-trips. Silence alone is normal in
@@ -794,7 +801,8 @@ class BridgeManager:
             try:
                 self.history.record_event(ev["pubkey"], ev.get("event", ""), ev.get("detail", ""),
                                           snr=ev.get("snr"), rssi=ev.get("rssi"),
-                                          route=ev.get("route"), hops=ev.get("hops"))
+                                          route=ev.get("route"), hops=ev.get("hops"),
+                                          hop_src=ev.get("hop_src"))
             except Exception:
                 pass
         for q in list(self._ws):
