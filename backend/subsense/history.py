@@ -26,8 +26,10 @@ class History:
             "CREATE TABLE IF NOT EXISTS readings("
             "pubkey TEXT NOT NULL, type_key TEXT NOT NULL, value REAL, "
             "lat REAL, lon REAL, alt REAL, ts REAL NOT NULL, "
-            "source TEXT, scope TEXT, route TEXT, hops INTEGER)")
-        for col in ("source TEXT", "scope TEXT", "route TEXT", "hops INTEGER"):
+            "source TEXT, scope TEXT, route TEXT, hops INTEGER, "
+            "snr REAL, rssi INTEGER, hop_src TEXT)")
+        for col in ("source TEXT", "scope TEXT", "route TEXT", "hops INTEGER",
+                    "snr REAL", "rssi INTEGER", "hop_src TEXT"):
             try:   # migrate older DBs that predate these columns
                 self.db.execute(f"ALTER TABLE readings ADD COLUMN {col}")
             except Exception:
@@ -36,7 +38,13 @@ class History:
             "CREATE INDEX IF NOT EXISTS ix_readings ON readings(pubkey,type_key,ts)")
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS events("
-            "pubkey TEXT NOT NULL, event TEXT, detail TEXT, ts REAL NOT NULL)")
+            "pubkey TEXT NOT NULL, event TEXT, detail TEXT, ts REAL NOT NULL, "
+            "snr REAL, rssi INTEGER, route TEXT, hops INTEGER)")
+        for col in ("snr REAL", "rssi INTEGER", "route TEXT", "hops INTEGER"):
+            try:   # migrate older DBs that predate the per-event signal columns
+                self.db.execute(f"ALTER TABLE events ADD COLUMN {col}")
+            except Exception:
+                pass
         self.db.execute("CREATE INDEX IF NOT EXISTS ix_events ON events(pubkey,ts)")
         self.db.commit()
 
@@ -44,16 +52,21 @@ class History:
     def _field(r, name):
         return r.get(name) if isinstance(r, dict) else getattr(r, name, None)
 
-    def record(self, pubkey: str, readings, scope=None, route=None, hops=None) -> None:
+    def record(self, pubkey: str, readings, scope=None, route=None, hops=None,
+               snr=None, rssi=None, hop_src=None) -> None:
         """Append the numeric + location readings of one push/poll, with the
-        reading source (push|poll) and the per-push path context (scope, route,
-        hops) so a reconstructed row carries the same info a live one does. ALL
-        rows of one call share a single server receive-time `now` — so readings
-        and control events sort on one clock (the node clock drifts)."""
+        reading source (push|poll), the per-push path context (scope, route,
+        hops) AND the correlated last-hop signal (snr/rssi + hop_src = which
+        packet it came from) so every stored row carries its own signal — the
+        activity and its radio measurement live in one object, with no
+        render-time ring-buffer matching. ALL rows of one call share a single
+        server receive-time `now` — so readings and control events sort on one
+        clock (the node clock drifts)."""
         if not pubkey or not readings:
             return
         pubkey = str(pubkey).lower()
         now = time.time()
+        rssi = int(rssi) if isinstance(rssi, (int, float)) and not isinstance(rssi, bool) else None
         rows = []
         for r in readings:
             key = self._field(r, "type_key")
@@ -63,25 +76,31 @@ class History:
                 lat, lon = val.get("latitude"), val.get("longitude")
                 if lat is None or lon is None or (lat == 0 and lon == 0):
                     continue
-                rows.append((pubkey, "location", None, lat, lon, val.get("altitude"), now, src, scope, route, hops))
+                rows.append((pubkey, "location", None, lat, lon, val.get("altitude"), now, src, scope, route, hops, snr, rssi, hop_src))
             elif isinstance(val, (int, float)) and not isinstance(val, bool):
-                rows.append((pubkey, key, float(val), None, None, None, now, src, scope, route, hops))
+                rows.append((pubkey, key, float(val), None, None, None, now, src, scope, route, hops, snr, rssi, hop_src))
         if not rows:
             return
         with self._lock:
             self.db.executemany(
-                "INSERT INTO readings(pubkey,type_key,value,lat,lon,alt,ts,source,scope,route,hops) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?)", rows)
+                "INSERT INTO readings(pubkey,type_key,value,lat,lon,alt,ts,source,scope,route,hops,snr,rssi,hop_src) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
             self.db.commit()
 
-    def record_event(self, pubkey: str, event: str, detail: str = "", ts=None) -> None:
-        """Persist one outgoing/control event (poll, subscribe, region, paused…)."""
+    def record_event(self, pubkey: str, event: str, detail: str = "", ts=None,
+                     snr=None, rssi=None, route=None, hops=None) -> None:
+        """Persist one node event — a control action (poll, subscribe, region,
+        paused…) or an on-air observation (advert heard). An observed row carries
+        its own last-hop signal (snr/rssi/route/hops) so the log shows the RF
+        measurement with the event, no separate lookup."""
         if not pubkey or not event:
             return
+        rssi = int(rssi) if isinstance(rssi, (int, float)) and not isinstance(rssi, bool) else None
         with self._lock:
             self.db.execute(
-                "INSERT INTO events(pubkey,event,detail,ts) VALUES(?,?,?,?)",
-                (str(pubkey).lower(), str(event), str(detail or ""), float(ts) if ts else time.time()))
+                "INSERT INTO events(pubkey,event,detail,ts,snr,rssi,route,hops) VALUES(?,?,?,?,?,?,?,?)",
+                (str(pubkey).lower(), str(event), str(detail or ""),
+                 float(ts) if ts else time.time(), snr, rssi, route, hops))
             self.db.commit()
 
     def query(self, pubkey: str, since: float, limit: int = 1000) -> dict:
@@ -93,27 +112,33 @@ class History:
         pref = pubkey.lower() + "%"
         with self._lock:
             rows = self.db.execute(
-                "SELECT type_key,value,lat,lon,alt,ts,source,scope,route,hops FROM readings "
+                "SELECT type_key,value,lat,lon,alt,ts,source,scope,route,hops,snr,rssi,hop_src FROM readings "
                 "WHERE pubkey LIKE ? AND ts>=? ORDER BY ts", (pref, since)).fetchall()
             evrows = self.db.execute(
-                "SELECT ts,event,detail FROM events "
+                "SELECT ts,event,detail,snr,rssi,route,hops FROM events "
                 "WHERE pubkey LIKE ? AND ts>=? ORDER BY ts", (pref, since)).fetchall()
         out: dict = {}
-        meta: dict = {}   # per-push path context, keyed by rounded ts (compact, so series stay small)
-        for type_key, value, lat, lon, alt, ts, source, scope, route, hops in rows:
+        # per-push context + correlated last-hop signal, keyed by rounded ts
+        # (compact, so the value series stay small): [scope,route,hops,snr,rssi,hop_src].
+        # Trailing fields are appended, so an older client reading [0:3] still works.
+        meta: dict = {}
+        for type_key, value, lat, lon, alt, ts, source, scope, route, hops, snr, rssi, hop_src in rows:
             if type_key == "location":
                 out.setdefault("location", []).append([ts, lat, lon, alt, source])
             else:
                 out.setdefault(type_key, []).append([ts, value, source])
-            if scope is not None or route is not None or hops is not None:
-                meta[str(round(ts))] = [scope, route, hops]
+            if any(v is not None for v in (scope, route, hops, snr, rssi)):
+                meta[str(round(ts))] = [scope, route, hops, snr, rssi, hop_src]
         for k in out:
             if len(out[k]) > limit:
                 out[k] = out[k][-limit:]
         if meta:
             out["_meta"] = meta
         if evrows:
-            out["_events"] = [[ts, ev, dt] for ts, ev, dt in evrows][-limit:]
+            # [ts,event,detail,snr,rssi,route,hops]: signal fields are appended, so
+            # an older client reading [0:3] still works.
+            out["_events"] = [[ts, ev, dt, snr, rssi, route, hops]
+                              for ts, ev, dt, snr, rssi, route, hops in evrows][-limit:]
         return out
 
     def prune(self) -> None:

@@ -31,6 +31,9 @@ const rowCat=e=>e.kind==="reading"?"reading":(e.cat||((e.event==="advert"||e.eve
 const hopTipAdvert="Last hop from this node's own advert (its key is in the packet). The companion's ear, not end-to-end.";
 const hopTipPush="Approximate (\u2248): time-matched to the push within ~3 s. An encrypted push carries no sender id, so this may be a different packet the companion heard. Last hop only, not end-to-end.";
 const isApproxHop=h=>h&&h.src==='push';
+// The last-hop of any activity row — persisted (e.last_hop) or a live WS event whose
+// signal arrives flat (e.snr/e.rssi). Events that carry signal are adverts (exact).
+const evHop=e=>e.last_hop||((e.snr!=null||e.rssi!=null)?{snr:e.snr,rssi:e.rssi,route:e.route,hops:e.hops,src:'advert',at:e.at}:null);
 const fmtDbm=v=>(v<0?"\u2212":"")+Math.abs(Math.round(v))+" dBm";
 function hopChip(h){ if(!h||(h.rssi==null&&h.snr==null)) return '';
   const approx=isApproxHop(h);
@@ -379,14 +382,12 @@ function feedRow(e){
     const route=e.route!=null?e.route:(st.route||r0.route);
     const hops=e.hops!=null?e.hops:st.hops;
     const pathTxt=route?(route==='direct'?('direct'+(hops!=null?` ${hops}h`:'')):'flood'):'';
-    const sn=(S.status.sensors||[]).find(x=>samePub(x.pubkey,e.pubkey));
-    let lh=e.last_hop||(e.status&&e.status.last_hop)||null;
-    if(!lh&&sn&&sn.last_hop&&Math.abs((e.at||0)-(sn.last_hop.at||0))<120) lh=sn.last_hop;
+    const lh=e.last_hop||(e.status&&e.status.last_hop)||null;   // signal rides on the row itself
     const meta2=`${hopChip(lh)}${scope?`<span class="m-scope">${esc(scope)}</span>`:''}${pathTxt?`<span class="pchip ${route==='direct'?'dir':'fld'}">${esc(pathTxt)}</span>`:''}`;
     return `<div class="lr" ${rowAtt(e)}><span class="t">${t}</span><span class="pay"><b style="color:var(--text);font-weight:500">${esc(name)}</b> &nbsp;${esc(detail)}</span><span class="meta2">${meta2}</span><span class="ev ${r0.source==='poll'?'poll':'push'}"><span class="ar in">↓</span>${esc(evLabel(r0.source||'push'))}</span></div>`; }
   const inc=IN_EVENTS.has(e.event);
   const sig=rowCat(e)==="signal"?" sig":"";
-  return `<div class="lr${sig}" ${rowAtt(e)}><span class="t">${t}</span><span class="pay"><b style="color:var(--text);font-weight:500">${esc(name)}</b> &nbsp;${esc(e.detail||'')}</span><span class="meta2"></span><span class="ev ${cls(e.event)}"><span class="ar ${inc?'in':'out'}">${inc?'↓':'↑'}</span>${esc(evLabel(e.event))}</span></div>`;
+  return `<div class="lr${sig}" ${rowAtt(e)}><span class="t">${t}</span><span class="pay"><b style="color:var(--text);font-weight:500">${esc(name)}</b> &nbsp;${esc(e.detail||'')}</span><span class="meta2">${hopChip(evHop(e))}</span><span class="ev ${cls(e.event)}"><span class="ar ${inc?'in':'out'}">${inc?'↓':'↑'}</span>${esc(evLabel(e.event))}</span></div>`;
 }
 // ---------------- live event details modal ---------------- //
 function readingDetail(r){
@@ -414,7 +415,7 @@ function showEvent(id){
   else facts.push(['Event', e.event||'—']);
   if(isReading && scope) facts.push(['Flood scope', scope]);
   if(isReading && route) facts.push(['Path', route==='direct'?('direct'+(hops!=null?` · ${hops} hop${hops===1?'':'s'}`:'')):'flood']);
-  const lh=e.last_hop||st.last_hop||null;
+  const lh=evHop(e)||st.last_hop||null;
   if(lh && (lh.rssi!=null||lh.snr!=null)){
     const ap=lh.src==='push', p=[];
     if(lh.rssi!=null) p.push(fmtDbm(+lh.rssi));
@@ -506,8 +507,20 @@ function eventLog(pubs, limit){
       });
     });
     const meta=h._meta||{};
-    Object.values(byTs).forEach(g=>{ const m=meta[String(Math.round(g.at))]||[]; const e={kind:'reading',pubkey:pub,at:g.at,readings:g.readings,scope:m[0],route:m[1],hops:m[2]}; seen.add(keyOf(e)); out.push(e); });
-    (h._events||[]).forEach(row=>{ const e={kind:'event',pubkey:pub,at:row[0],event:row[1],detail:row[2]}; seen.add(keyOf(e)); out.push(e); });
+    Object.values(byTs).forEach(g=>{ const m=meta[String(Math.round(g.at))]||[];
+      // m = [scope,route,hops,snr,rssi,hop_src]: the last-hop signal rides with
+      // the row, so each activity carries its own measurement (no load-time match).
+      const snr=m[3], rssi=m[4];
+      const last_hop=(snr!=null||rssi!=null)?{snr,rssi,route:m[1],hops:m[2],src:m[5]||'push',at:g.at}:null;
+      const e={kind:'reading',pubkey:pub,at:g.at,readings:g.readings,scope:m[0],route:m[1],hops:m[2],last_hop};
+      seen.add(keyOf(e)); out.push(e); });
+    (h._events||[]).forEach(row=>{
+      // row = [ts,event,detail,snr,rssi,route,hops]: an observed event (advert) carries
+      // its own exact last-hop signal; control events have the trailing fields null.
+      const snr=row[3], rssi=row[4];
+      const last_hop=(snr!=null||rssi!=null)?{snr,rssi,route:row[5],hops:row[6],src:'advert',at:row[0]}:null;
+      const e={kind:'event',pubkey:pub,at:row[0],event:row[1],detail:row[2],last_hop};
+      seen.add(keyOf(e)); out.push(e); });
   });
   S.events.forEach(e=>{ if(!(pubs||[]).some(p=>samePub(p,e.pubkey))) return; const k=keyOf(e); if(!seen.has(k)){ seen.add(k); out.push(e); } });
   out.sort((a,b)=>(b.at||0)-(a.at||0));

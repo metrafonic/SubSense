@@ -36,9 +36,12 @@ class SensorRuntime:
         self.next_retry: float = 0.0         # don't retry a dead node before this (backoff)
         self.backoff: int = 60               # current retry interval, grows to a cap
         self.last_fix_at: Optional[float] = None   # last non-0,0 location seen
+        self.last_advert_at: float = 0.0     # throttle: collapse one advert's flood echoes
 
 
 GPS_FIX_WINDOW = 1800.0   # ~2 read-cycles; a fix older than this reads as "unknown"
+ADVERT_LOG_THROTTLE_S = 30.0   # one flood advert reaches us by several paths within seconds;
+                               # persist the strongest once per window, show the rest live-only
 
 
 def effective_duration(duration_secs: int) -> int:
@@ -260,9 +263,13 @@ class BridgeManager:
         lh = self.mesh.last_hop_for_push(pub_pre, time.time())
         if lh:
             rt.status.last_hop = {**lh, "src": "push"}
-        # persist now that the per-push path context is known (for trends + the log)
+        # persist now that the per-push path context AND the correlated last-hop
+        # signal are known: snr/rssi ride with the reading row itself (one object),
+        # so the activity log reads signal off each row — no render-time stitching.
         self.history.record(full, readings, scope=rt.status.scope,
-                            route=rt.status.route, hops=rt.status.hops)
+                            route=rt.status.route, hops=rt.status.hops,
+                            snr=(lh or {}).get("snr"), rssi=(lh or {}).get("rssi"),
+                            hop_src="push" if lh else None)
         rt.status.last_readings = [
             {"type_key": r.type_key, "value": r.value, "source": r.source, "at": r.at}
             for r in readings]
@@ -276,17 +283,27 @@ class BridgeManager:
     async def _on_rx(self, e: dict):
         """RX-log firehose. No mesh lock / I/O here: read-only + broadcast."""
         snr, rssi, hops = e.get("snr"), e.get("rssi"), e.get("hops")
+        route = e.get("route")
         full = ""
         adv = e.get("adv_key")
         if adv:
             rt = self._find(str(adv).lower()[:12])
             if rt:
+                # The node announced itself: its key is IN the packet, so this is an
+                # EXACT last-hop (identity-wise) — unlike the push ±3 s heuristic.
                 full = rt.contact.get("public_key") or ""
-                rt.status.last_hop = {"rssi": rssi, "snr": snr, "route": e.get("route"),
-                                      "hops": hops, "at": e.get("at"), "src": "advert"}
+                at = e.get("at") or time.time()
+                rt.status.last_hop = {"rssi": rssi, "snr": snr, "route": route,
+                                      "hops": hops, "at": at, "src": "advert"}
+                # One flood advert reaches us by several paths within seconds; persist
+                # the first per window as a row, show later echoes live-only (no dup row).
+                echo = (at - rt.last_advert_at) <= ADVERT_LOG_THROTTLE_S
+                if not echo:
+                    rt.last_advert_at = at
                 await self._broadcast({"kind": "event", "pubkey": full, "event": "advert",
-                                       "detail": f"advert heard \u00b7 SNR {snr} \u00b7 {hops}h",
-                                       "cat": "signal"})
+                                       "detail": "advertised" + (f" \u00b7 {hops}h" if hops is not None else ""),
+                                       "cat": "signal", "live": echo,
+                                       "snr": snr, "rssi": rssi, "route": route, "hops": hops})
                 await self._broadcast({"kind": "sensor", "sensor": self._sensor_dict(rt)})
         await self._broadcast({"kind": "event", "pubkey": full, "event": "rx",
                                "detail": f"{e.get('ptype')} \u00b7 SNR {snr} \u00b7 RSSI {rssi} \u00b7 {e.get('route')} {hops}h",
@@ -771,10 +788,13 @@ class BridgeManager:
         # per-node event log survives reloads — readings go to the readings table.
         if ev.get("kind") == "event":
             ev.setdefault("cat", "control")
-        live = ev.get("cat") == "signal" and ev.get("event") == "rx"   # firehose: never persisted
+        # never persisted: the raw firehose, and advert echoes already logged this window
+        live = ev.get("live") or (ev.get("cat") == "signal" and ev.get("event") == "rx")
         if ev.get("kind") == "event" and ev.get("pubkey") and not live:
             try:
-                self.history.record_event(ev["pubkey"], ev.get("event", ""), ev.get("detail", ""))
+                self.history.record_event(ev["pubkey"], ev.get("event", ""), ev.get("detail", ""),
+                                          snr=ev.get("snr"), rssi=ev.get("rssi"),
+                                          route=ev.get("route"), hops=ev.get("hops"))
             except Exception:
                 pass
         for q in list(self._ws):
