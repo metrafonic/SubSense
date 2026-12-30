@@ -14,7 +14,7 @@ import time
 
 Transport = Literal["serial", "ble", "tcp"]
 Role = Literal["admin", "readonly"]
-Provenance = Literal["push", "poll", "path"]
+Provenance = Literal["push", "poll", "path", "advert"]
 
 MAX_DURATION_SECS = 65535 # firmware timeout_secs is 2 bytes (~18.2 h)
 MIN_DURATION_SECS = 600   # shortest subscription lease we will request (doc §3/§6)

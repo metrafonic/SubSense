@@ -302,6 +302,11 @@ class BridgeManager:
                 # EXACT last-hop (identity-wise) — unlike the push ±3 s heuristic.
                 full = rt.contact.get("public_key") or ""
                 at = e.get("at") or time.time()
+                # WI-2: an advert is inbound — proof of LIVENESS (we heard the node),
+                # but NOT of command-reachability (the uplink may still fail). Update
+                # last_heard/last_source only; never flip `reachable` from an advert.
+                rt.status.last_heard = at
+                rt.status.last_source = "advert"
                 rt.status.last_hop = {"rssi": rssi, "snr": snr, "route": route,
                                       "hops": hops, "at": at, "src": "advert"}
                 # One flood advert reaches us by several paths within seconds; persist
@@ -309,6 +314,8 @@ class BridgeManager:
                 echo = (at - rt.last_advert_at) <= ADVERT_LOG_THROTTLE_S
                 if not echo:
                     rt.last_advert_at = at
+                    if self.ha:   # keep HA's last_heard (liveness) in step, once per window
+                        self.ha.publish_diag(full, rt.status)
                 await self._broadcast({"kind": "event", "pubkey": full, "event": "advert",
                                        "detail": "advertised" + (f" \u00b7 {hops}h" if hops is not None else ""),
                                        "cat": "signal", "live": echo, "hop_src": "advert",
@@ -740,8 +747,10 @@ class BridgeManager:
             full = rt.contact.get("public_key") if rt.contact else rt.cfg.pubkey
             if self.ha:
                 self.ha.publish_reach(full, rt.status.reachable)
-            ev = ("online", "reachable again") if rt.status.reachable else \
-                 ("offline", "no reply — likely out of range")
+            # Report the observed fact (commands answering or not), not a guessed
+            # cause like "out of range" — see reliability-plan principle 5.
+            ev = ("online", "commands answering again") if rt.status.reachable else \
+                 ("offline", "no reply to commands")
             await self._broadcast({"kind": "event", "pubkey": full, "event": ev[0], "detail": ev[1]})
             await self._broadcast({"kind": "sensor", "sensor": self._sensor_dict(rt)})
 

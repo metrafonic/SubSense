@@ -258,7 +258,7 @@ function leaseBar(s, compact){
   if(compact) return `<div class="lease ${L.state} compact" title="${esc(lab+' — '+text)}">${track}<div class="ls-text">${esc(text)}</div></div>`;
   const cap={live:`renews in ${dur(L.nr?L.nr-Date.now()/1000:L.left)}${L.heard?' · heard '+L.heard:''}`,
     renewing:'in the renewal window · SubSense re-subscribes and the bar resets on success',
-    risk:`node unreachable inside the renewal window · ~${dur(L.left)} to lapse`,
+    risk:`node not answering inside the renewal window · ~${dur(L.left)} to lapse`,
     lapsed:'the node stopped pushing · SubSense re-subscribes when it is next heard'}[L.state];
   return `<div class="lease ${L.state}"><div class="ls-state">${lab}</div>${track}
     <div class="ls-ticks"><span class="l">${hhmm(L.a)} subscribed</span>${L.win!=null&&L.state!=='lapsed'?`<span style="left:${L.win.toFixed(1)}%">renews ${hhmm(L.nr)}</span>`:''}<span class="r">${L.state==='lapsed'?'expired':'expires'} ${hhmm(L.e)}</span></div>
@@ -279,8 +279,8 @@ function quietOf(s){
   // surface the two exceptions worth knowing — never call it "offline".
   if(s.paused||!s.subscribed) return null;
   if(s.reachable===false)
-    return {msg:'likely out of range',
-      note:'No reply on recent round-trips. Silence alone is normal in push mode — this flips only after repeated failures. Request a reading to confirm.'};
+    return {msg:'not answering commands',
+      note:'Our recent commands (poll / subscribe) got no reply — an uplink fact only. The node may still be alive and heard (see "last heard"); SubSense does not guess why. Request a reading to re-test.'};
   const ws=s.watches||[], locOnly=ws.length>0&&ws.every(w=>w.type_key==='location');
   if(s.gps_fix===false&&locOnly)
     return {msg:"no GPS fix — location watch can't fire",
@@ -381,7 +381,7 @@ function consoleNode(s){
     ${body}
     ${quietBlock(s,true)}
     <div class="nc-side">${sideHtml}<div class="nc-when">${when}</div></div>
-    <div class="nc-foot"><span class="trigline"><span class="trig">push</span> ${watchTxt}</span><span>${unreach?'<span style="color:var(--amber)">likely out of range</span>':(paused?'paused':'')}</span></div>
+    <div class="nc-foot"><span class="trigline"><span class="trig">push</span> ${watchTxt}</span><span>${unreach?'<span style="color:var(--amber)">not answering commands</span>':(paused?'paused':'')}</span></div>
   </a>`;
 }
 function feedRow(e){
@@ -555,7 +555,7 @@ function vNodeDetail(v){
   const watchedKeys=(s.watches||[]).map(w=>w.type_key);
   const rideAlong=metrics.filter(r=>!watchedKeys.includes(r.type_key)).map(r=>readingLabel(r.type_key).toLowerCase());
   const heard=s.last_heard?`<span class="prov ${s.last_source==='poll'?'poll':''}"><span class="pd"></span>${esc(s.last_source||'push')}</span><span class="sep">·</span>${ago(s.last_heard)} ago`:'waiting for a change';
-  const state=paused?'paused':(unreach?'likely out of range':(s.subscribed?'subscribed · reachable':'connecting…'));
+  const state=paused?'paused':(unreach?'not answering commands':(s.subscribed?'subscribed · reachable':'connecting…'));
   const ident=`<div class="s-top"><div class="s-name"><span class="dot ${dotc}"></span>${esc(s.name||s.pubkey.slice(0,8))}</div></div>
     <div class="s-meta"><span class="key">${esc(s.pubkey.slice(0,12))}</span><span class="role">${esc(s.role||'admin')}</span><span class="sep">·</span><span>${esc(state)}</span>${unreach?`<span class="oor">since ${ago(s.unreachable_since)} ago</span>`:''}<span class="sep">·</span>${heard}${pathChip(s.route, s.hops, s.path_src, TIPS.path)}${s.scope?`<span class="sep">·</span><span>${esc(s.scope)}</span>`:''}</div>${hopLine(s)}`;
   const LS=leaseStrip(s), LL=leaseOf(s);
@@ -578,7 +578,7 @@ function vNodeDetail(v){
       ${(unreach || (!paused && !s.subscribed))
         ? actBtn(s,'discover_path','Re-discover path','Reset the stored route so the next exchange re-learns a path') : ''}
       ${paused ? '<span class="s-recover paused">Paused — no live pushes. Pull a value on demand with Request reading.</span>'
-        : unreach ? '<span class="s-recover">No reply lately — likely out of range. Try Request reading, or reset the route; SubSense keeps retrying.</span>'
+        : unreach ? '<span class="s-recover">No reply to recent commands. Try Request reading, or reset the route; SubSense keeps retrying.</span>'
         : !s.subscribed ? '<span class="s-recover">Not subscribed yet — SubSense is (re)connecting. You can still Request a reading now.</span>'
         : ''}
       <span class="s-foot-r">
@@ -610,7 +610,7 @@ function sensorCard(s){
         <span class="track"><span class="knob"></span></span><span class="swlbl">${paused?'paused':(s.subscribed?'subscribed':'connecting…')}</span>
       </button>
     </div>
-    <div class="s-meta"><span class="key">${esc(s.pubkey.slice(0,12))}</span><span class="role">${esc(s.role||'admin')}</span>${s.scope?`<span class="sep">·</span><span>${esc(s.scope)}</span>`:''}${pathChip(s.route, s.hops, s.path_src, TIPS.path)}<span class="sep">·</span>${heard}${unreach?`<span class="sep">·</span><span class="oor">likely out of range · ${ago(s.unreachable_since)}</span>`:''}</div>
+    <div class="s-meta"><span class="key">${esc(s.pubkey.slice(0,12))}</span><span class="role">${esc(s.role||'admin')}</span>${s.scope?`<span class="sep">·</span><span>${esc(s.scope)}</span>`:''}${pathChip(s.route, s.hops, s.path_src, TIPS.path)}<span class="sep">·</span>${heard}${unreach?`<span class="sep">·</span><span class="oor">not answering commands · ${ago(s.unreachable_since)}</span>`:''}</div>
     ${leaseBar(s,false)}${quietBlock(s,false)}
     <div class="s-readout">
       ${loc?`<div class="coords">${(+loc.value.latitude).toFixed(4)}, ${(+loc.value.longitude).toFixed(4)}${loc.value.altitude!=null?`<span class="alt">alt ${(+loc.value.altitude).toFixed(0)} m</span>`:''}${watchedKeys.includes('location')?'<span class="trig">triggers push</span>':''}</div><div class="s-prov">${locProv(s)}${loc.value.altitude!=null?altChip():''}</div>`:''}
@@ -626,7 +626,7 @@ function sensorCard(s){
       ${(unreach || (!paused && !s.subscribed))
         ? actBtn(s,'discover_path','Re-discover path','Reset the stored route so the next exchange re-learns a path') : ''}
       ${paused ? '<span class="s-recover paused">Paused — no live pushes. Pull a value on demand with Request reading.</span>'
-        : unreach ? '<span class="s-recover">No reply lately — likely out of range. Try Request reading, or reset the route; SubSense keeps retrying.</span>'
+        : unreach ? '<span class="s-recover">No reply to recent commands. Try Request reading, or reset the route; SubSense keeps retrying.</span>'
         : !s.subscribed ? '<span class="s-recover">Not subscribed yet — SubSense is (re)connecting. You can still Request a reading now.</span>'
         : ''}
       <span class="s-foot-r">
