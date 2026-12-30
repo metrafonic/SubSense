@@ -35,6 +35,10 @@ POLL_CEIL_S = 50.0
 RETRY_BACKOFF_S = 2        # inter-attempt backoff (lock released)
 RxCb = Callable[[dict], Awaitable[None]]
 PUSH_CORR_WINDOW_S = 3.0   # an RX-log row this close to a push is taken as its last hop
+# A telemetry push / poll reply shows up in the RX log as a RESPONSE-type frame
+# (meshcore TELEMETRY_RESPONSE, 0x8B); only such frames are accepted as a push's
+# last hop, so unrelated firehose (REQ, group text, adverts) is never grabbed.
+PUSH_FRAME_PTYPES = {"RESPONSE"}
 ReadingCb = Callable[[str, list[Reading]], Awaitable[None]]   # (pubkey_prefix, readings)
 
 
@@ -339,16 +343,21 @@ class MeshcoreClient:
                 log.debug("on_rx failed: %s", e)
 
     def last_hop_for_push(self, pubkey_pre: str, now: float) -> Optional[dict]:
-        """Most recent RX-log row within ~3 s of `now`, as the last-hop signal of a
-        frame that just arrived (encrypted payloads carry no sender id, so this is the
-        latest packet heard). Reliable only when called the instant the frame arrives —
-        its own RX row is then the newest — which is how pushes and the client's
-        subscribe/unsubscribe reply capture use it; a later caller can get another
-        node's packet instead."""
+        """Last-hop signal for a telemetry frame that just arrived, from the RX log
+        (encrypted payloads carry no sender id). WI-7: restrict the match to a plausible
+        telemetry frame — a RESPONSE-type RX row (what a push / poll reply is), within
+        the window, and never an advert — so an unrelated firehose packet (REQ, group
+        text, another node's advert) is not grabbed as this push's signal. If no such
+        frame is in the window, return None rather than assert a wrong one. Reliable
+        only when called the instant the frame arrives (its RX row is then the newest),
+        which is how the push path uses it."""
         for e in reversed(self._recent_rx):
-            if abs(now - (e.get("at") or 0)) <= PUSH_CORR_WINDOW_S:
-                return {"rssi": e["rssi"], "snr": e["snr"], "route": e["route"],
-                        "hops": e["hops"], "at": e["at"]}
+            if abs(now - (e.get("at") or 0)) > PUSH_CORR_WINDOW_S:
+                continue
+            if e.get("adv_key") or e.get("ptype") not in PUSH_FRAME_PTYPES:
+                continue  # advert or non-telemetry firehose — not this push's frame
+            return {"rssi": e["rssi"], "snr": e["snr"], "route": e["route"],
+                    "hops": e["hops"], "at": e["at"]}
         return None
 
     async def _on_poll_response(self, event):
