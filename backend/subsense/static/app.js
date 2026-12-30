@@ -853,6 +853,15 @@ async function saveDefaults(btn){ const v=sfVals(DEF); if(v.err) return; const d
 const BUDGET=14;
 function trigUsed(o){ return o.watches.reduce((a,w)=>{const t=S.types.find(x=>x.key===w.type_key);return a+(t?t.bytes:0);},0); }
 const LOCP=[10,25,50,100,200,500,1000], LOCCUST={};
+// WI-9: a DESIGN-TIME airtime estimate (fixed radio params, not a runtime guess).
+// A push at SF8 / BW 62.5 kHz / CR 4/8 costs a known airtime; the fastest speed a
+// move-threshold D can keep up with is v = D x duty / airtime. Duty is a node
+// setting we may not know here, so we show the firmware default (50%) and 10%.
+function pushAirtimeS(payloadB){ const SF=8,BW=62500,CR=4,Tsym=Math.pow(2,SF)/BW;
+  const Tpre=(8+4.25)*Tsym, npay=8+Math.max(Math.ceil((8*payloadB-4*SF+28+16)/(4*SF))*(CR+4),0);
+  return Tpre+npay*Tsym; }
+function airtimeHint(D){ if(!(D>0)) return ''; const A=pushAirtimeS(30), f=x=>x>=10?Math.round(x):x.toFixed(1);
+  return `≈ ${A.toFixed(2)} s airtime per push · keeps up to ~${f(D*0.5/A)} m/s (50% duty, firmware default) / ~${f(D*0.1/A)} m/s (10%) before the radio's airtime budget throttles`; }
 const locLbl=m=>m>=1000?(m/1000)+' km':m+' m';
 const UNITS={temperature:'°C',voltage:'V',humidity:'%',pressure:'hPa'};
 function locCtl(K,i,w){ const th=+w.threshold, preset=LOCP.includes(th), cust=!!LOCCUST[K+i]||!preset;
@@ -860,7 +869,7 @@ function locCtl(K,i,w){ const th=+w.threshold, preset=LOCP.includes(th), cust=!!
 function locPick(k,i,v){ const K=k+i; if(v==='custom'){ LOCCUST[K]=true; rerender(k); } else { LOCCUST[K]=false; trigSet(k,i,v); } }
 function trigRow(k,w,i){ const t=S.types.find(x=>x.key===w.type_key)||{}, K=cls(k), loc=w.type_key==='location', lbl=readingLabel(w.type_key), u=UNITS[w.type_key]||'';
   const ctl=loc?locCtl(K,i,w):`<span class="pill"><input type="text" inputmode="decimal" aria-label="${esc(lbl)} change threshold" value="${esc(w.threshold)}" onchange="trigSet('${K}',${i},this.value)">${u?`<span class="u">${esc(u)}</span>`:''}</span>`;
-  return `<div class="trow"><span class="pre">${loc?'it moves ≥':esc(lbl.toLowerCase())+' changes ≥'}</span>${ctl}<span class="tbz" title="Counts toward the ${BUDGET} B budget">${t.bytes||0} B</span><button type="button" class="tdel" aria-label="Remove ${esc(lbl)} trigger" onclick="trigDel('${K}',${i})">✕</button></div>${loc&&(+w.threshold<25)?'<div class="jit">Below ~25 m, GPS jitter alone can trigger pushes.</div>':''}`; }
+  return `<div class="trow"><span class="pre">${loc?'it moves ≥':esc(lbl.toLowerCase())+' changes ≥'}</span>${ctl}<span class="tbz" title="Counts toward the ${BUDGET} B budget">${t.bytes||0} B</span><button type="button" class="tdel" aria-label="Remove ${esc(lbl)} trigger" onclick="trigDel('${K}',${i})">✕</button></div>${loc&&(+w.threshold<25)?'<div class="jit">Below ~25 m, GPS jitter alone can trigger pushes.</div>':''}${loc?`<div class="airt">${esc(airtimeHint(+w.threshold))}</div>`:''}`; }
 function trigSelect(k){ const o=SF(k), have=o.watches.map(w=>w.type_key), left=BUDGET-trigUsed(o), K=cls(k);
   const opts=S.types.filter(t=>!have.includes(t.key)&&!(o.role==='readonly'&&t.key==='location'));
   if(!opts.length) return `<span class="faintnote">Every reading is already a trigger.</span>`;
