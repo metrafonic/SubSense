@@ -213,7 +213,7 @@ function paint(){ const v=$("#view"); if(!v) return; ({console:vConsole,sensors:
 // ---------------- teaching layer: lease timeline, silence resolver, provenance ---------------- //
 const READ_CYCLE=60, QUIET_AFTER=2*READ_CYCLE;           // "quiet" = no reading for > ~2x the read cycle
 const TIPS={
-  loc:"Mesh GPS is encoded to ~11 m — fine for tracking, not for survey work.",
+  loc:"Mesh grid resolution ~11 m — the ×10000 lat/lon encoding step, NOT a fix-accuracy estimate. The telemetry packet carries no HDOP or satellite count, so true accuracy is unknown.",
   path:"last-known path, not live reachability",
   alt:"GPS altitude drifts by tens of metres; treat it as a rough hint.",
   radio:"the mesh carries no per-push signal; this is companion-level, not per-sensor",
@@ -278,9 +278,8 @@ function quietBlock(s, compact){
   return `<div class="quiet warn${compact?' compact':''}" title="${esc(q.note)}"><span class="q-dot"></span><span class="q-head">${esc(q.msg)}</span></div>`;
 }
 function locProv(s){
-  const chip=`<span class="pchip mut" title="${esc(TIPS.loc)}">~11 m · mesh</span>`;
   const path=s.route?`<span class="pchip ${s.route==='direct'?'dir':'fld'}" title="${esc(TIPS.path)}">${s.route==='direct'?'direct '+(s.hops!=null?s.hops:0)+'-hop':'flood'}</span>`:'';
-  return chip+path;
+  return path;
 }
 const altChip=()=>`<span class="pchip warn" title="${esc(TIPS.alt)}">low-confidence</span>`;
 // ---------------- console ---------------- //
@@ -540,7 +539,7 @@ function vNodeDetail(v){
   const lstate=LL?{live:'Live',renewing:'Renewing',risk:'Renewal at risk',lapsed:'Lapsed'}[LL.state]:'';
   const capline=lcap?`<div class="nd-lcap ${cls(LL.state)}"><b>${esc(lstate)}</b><span>${esc(lcap)}</span>${tip('A subscription is a lease: the node pushes only until it expires. The hatched band along the top edge is the renewal window where SubSense re-subscribes.')}</div>`:'';
   const readout=`<div class="s-readout nd-readout">
-      ${loc?`<div class="coords">${(+loc.value.latitude).toFixed(4)}, ${(+loc.value.longitude).toFixed(4)}${loc.value.altitude!=null?`<span class="alt">alt ${(+loc.value.altitude).toFixed(0)} m</span>`:''}${watchedKeys.includes('location')?'<span class="trig">triggers push</span>':''}</div><div class="s-prov"><span class="pchip mut" title="${esc(TIPS.loc)}">~11 m · mesh</span>${loc.value.altitude!=null?altChip():''}</div>`:''}
+      ${loc?`<div class="coords">${(+loc.value.latitude).toFixed(4)}, ${(+loc.value.longitude).toFixed(4)}${loc.value.altitude!=null?`<span class="alt">alt ${(+loc.value.altitude).toFixed(0)} m</span>`:''}${watchedKeys.includes('location')?'<span class="trig">triggers push</span>':''} ${tip(TIPS.loc)}</div><div class="s-prov">${loc.value.altitude!=null?altChip():''}</div>`:''}
       ${metrics.length?`<div class="metrics">${metrics.map(r=>{const t=S.types.find(x=>x.key===r.type_key)||{};const trg=watchedKeys.includes(r.type_key)?' <span class="trig">triggers push</span>':'';return `<span>${esc(r.type_key)} <b>${esc(fmtVal(r.value))}${t.unit?' '+esc(t.unit):''}</b>${trg}</span>`;}).join('')}</div>`:''}
       ${rs.length&&rideAlong.length?`<div class="s-ride">${rideAlong.join(' &amp; ')} carry no trigger of their own — they refresh with the last push or poll.</div>`:''}
       ${!rs.length?"<div class=\"s-nodata\">No reading yet — it arrives when a watched value crosses its threshold, or when you request one.</div>":''}

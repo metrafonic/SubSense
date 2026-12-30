@@ -238,7 +238,7 @@ class BridgeManager:
                         rt.status.gps_fix = True
                         rt.last_fix_at = time.time()
                 if lat is not None and lon is not None and not (lat == 0 and lon == 0):
-                    acc = 15
+                    acc = None   # the telemetry packet carries no accuracy/HDOP — don't publish a fake gps_accuracy circle
                     extra = {"source": r.source, "scope": rt.status.scope}
                     alt = r.value.get("altitude")
                     if alt is not None:
