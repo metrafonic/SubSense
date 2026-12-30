@@ -864,7 +864,7 @@ function pushAirtimeS(payloadB){ const SF=8,BW=62500,CR=4,Tsym=Math.pow(2,SF)/BW
   return Tpre+npay*Tsym; }
 function airtimeHint(D){ if(!(D>0)) return ''; const A=pushAirtimeS(30);
   const kmh=D*DUTY_MAX/A*3.6, f=x=>x>=10?Math.round(x):x.toFixed(1);
-  return `≈ ${A.toFixed(2)} s airtime per push · at 10% duty, keeps up to ~${f(kmh)} km/h before the airtime budget throttles`; }
+  return `Best for nodes travelling slower than ~${f(kmh)} km/h. Faster movers push more often than the radio's airtime allows (≈${A.toFixed(2)} s per push, 10% duty), so the track thins out — widen the distance for a faster node.`; }
 // WI-10: a MEASURED sliding-window load from the pushes we actually received (not a
 // guess about node state). Window W seconds; if the observed push airtime exceeds a
 // conservative 10% duty reference, report the measured fraction. Says nothing about
@@ -876,7 +876,7 @@ function airtimeLoad(s){ const h=s&&S.history[s.pubkey]; if(!h) return null;
   if(ts.length<4) return null;
   const span=Math.max(60, now-Math.min(...ts)), frac=ts.length*A/span;
   if(frac<RATE_REF) return null;
-  return `pushing fast · measured ~${ts.length} pushes in ${Math.round(span/60)} min ≈ ${Math.round(frac*100)}% airtime — above ~10%, a low-duty radio would start throttling`;
+  return `Pushing fast — ~${ts.length} pushes in the last ${Math.round(span/60)} min (≈${Math.round(frac*100)}% airtime). That's above a 10% radio budget, so on a low-duty node some pushes may be delayed — a wider trigger distance would ease it.`;
 }
 const locLbl=m=>m>=1000?(m/1000)+' km':m+' m';
 const UNITS={temperature:'°C',voltage:'V',humidity:'%',pressure:'hPa'};
