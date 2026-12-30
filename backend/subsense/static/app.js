@@ -555,12 +555,15 @@ function vNodeDetail(v){
   const watchedKeys=(s.watches||[]).map(w=>w.type_key);
   const rideAlong=metrics.filter(r=>!watchedKeys.includes(r.type_key)).map(r=>readingLabel(r.type_key).toLowerCase());
   const heard=s.last_heard?`<span class="prov ${s.last_source==='poll'?'poll':''}"><span class="pd"></span>${esc(s.last_source||'push')}</span><span class="sep">·</span>${ago(s.last_heard)} ago`:'waiting for a change';
-  const state=paused?'paused':(unreach?'not answering commands':(s.subscribed?'subscribed · reachable':'connecting…'));
+  const state=paused?'paused':(unreach?'not answering commands':(s.subscribed?(s.confirmed?'subscribed · reachable':'subscribed · awaiting first push'):'connecting…'));
   const ident=`<div class="s-top"><div class="s-name"><span class="dot ${dotc}"></span>${esc(s.name||s.pubkey.slice(0,8))}</div></div>
     <div class="s-meta"><span class="key">${esc(s.pubkey.slice(0,12))}</span><span class="role">${esc(s.role||'admin')}</span><span class="sep">·</span><span>${esc(state)}</span>${unreach?`<span class="oor">since ${ago(s.unreachable_since)} ago</span>`:''}<span class="sep">·</span>${heard}${pathChip(s.route, s.hops, s.path_src, TIPS.path)}${s.scope?`<span class="sep">·</span><span>${esc(s.scope)}</span>`:''}</div>${hopLine(s)}`;
   const LS=leaseStrip(s), LL=leaseOf(s);
-  const lcap=LL?(LL.state==='lapsed'?`expired ${hhmm(LL.e)}`:`${LL.nr?`renews ${hhmm(LL.nr)} · `:''}expires ${hhmm(LL.e)}`):'';
-  const lstate=LL?{live:'Live',renewing:'Renewing',risk:'Renewal at risk',lapsed:'Lapsed'}[LL.state]:'';
+  // WI-3: a lease we believe is active but that no push has confirmed reads "Assumed",
+  // not "Live" — our bookkeeping is not the node's state until a push backs it up.
+  const assumed=s.subscribed&&!s.confirmed&&LL&&LL.state!=='lapsed';
+  const lcap=LL?(LL.state==='lapsed'?`expired ${hhmm(LL.e)}`:`${assumed?'no push yet · ':''}${LL.nr?`renews ${hhmm(LL.nr)} · `:''}expires ${hhmm(LL.e)}`):'';
+  const lstate=LL?(assumed?'Assumed':{live:'Live',renewing:'Renewing',risk:'Renewal at risk',lapsed:'Lapsed'}[LL.state]):'';
   const capline=lcap?`<div class="nd-lcap ${cls(LL.state)}"><b>${esc(lstate)}</b><span>${esc(lcap)}</span>${tip('A subscription is a lease: the node pushes only until it expires. The hatched band along the top edge is the renewal window where SubSense re-subscribes.')}</div>`:'';
   const readout=`<div class="s-readout nd-readout">
       ${loc?`<div class="coords">${(+loc.value.latitude).toFixed(4)}, ${(+loc.value.longitude).toFixed(4)}${loc.value.altitude!=null?`<span class="alt">alt ${(+loc.value.altitude).toFixed(0)} m</span>`:''}${watchedKeys.includes('location')?'<span class="trig">triggers push</span>':''} ${tip(TIPS.loc)}</div><div class="s-prov">${loc.value.altitude!=null?altChip():''}</div>`:''}

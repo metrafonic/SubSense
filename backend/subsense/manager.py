@@ -227,6 +227,9 @@ class BridgeManager:
         await self._mark_reachable(rt, True)   # we just heard from the node
         for r in readings:
             rt.status.last_source = r.source
+            if r.source == "push":   # WI-3: a real push confirms the subscription is delivering
+                rt.status.confirmed = True
+                rt.status.last_push_at = rt.status.last_heard
             if r.hops is not None:
                 rt.status.hops = r.hops
             if r.route:
@@ -450,6 +453,10 @@ class BridgeManager:
     def _set_lease(self, rt: SensorRuntime, now: float, res: dict):
         """Record a granted/renewed subscription: subscribed_at, expires_at, next_renewal_at together."""
         st = rt.status
+        # WI-3: a FRESH subscribe (expiry was cleared) is only ASSUMED active until a
+        # push actually arrives on it; a renewal (expiry already set) keeps confirmed.
+        if st.expires_at is None:
+            st.confirmed = False
         st.subscribed_at = now
         st.expires_at = now + res.get("expiry_secs", effective_duration(rt.cfg.duration_secs))
         st.next_renewal_at = st.expires_at - renewal_lead(rt.cfg.duration_secs)

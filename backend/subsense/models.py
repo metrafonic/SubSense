@@ -133,6 +133,8 @@ class SensorStatus:
     name: str
     logged_in: bool = False
     subscribed: bool = False
+    confirmed: bool = False                 # a push has actually arrived on the current subscription
+    last_push_at: Optional[float] = None    # last push-source reading (subscription delivery evidence)
     paused: bool = False                    # subscription turned off by the user
     track_until: Optional[float] = None     # tracking window end (epoch s) or None
     duration_secs: int = 3600               # lease length
