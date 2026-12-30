@@ -385,6 +385,8 @@ class BridgeManager:
                 if self.ha:
                     self.ha.publish_sub_state(full, False)
                     self.ha.publish_diag(full, rt.status)
+                # No last-hop: same as the subscribe confirmation, an encrypted ack's
+                # frame can't be reliably told from other traffic (see _emit_subscribed).
                 await self._broadcast({"kind": "event", "pubkey": full, "event": "unsubscribed",
                                        "detail": ("confirmed by node · paused" if ack
                                                   else "no reply · will lapse on its own · paused")})
@@ -700,15 +702,13 @@ class BridgeManager:
         full = rt.contact.get("public_key") if rt.contact else rt.cfg.pubkey
         when = (datetime.datetime.fromtimestamp(rt.status.expires_at).strftime("%H:%M")
                 if rt.status.expires_at else "?")
-        # The confirmation is the node's own reply — a received RF frame — so it has
-        # a last hop. Correlate it like a push (±3 s, approx): no sender id, so this
-        # is the latest packet heard, not a keyed match.
-        lh = self.mesh.last_hop_for_push(full, time.time()) or {}
+        # No last-hop here on purpose: a subscribe/renew reply is encrypted (no sender
+        # id) and arrives after a round-trip, so the RX-log frame it maps to can't be
+        # told apart from other mesh traffic — every attempt grabbed another node's
+        # packet. Showing a wrong dBm is worse than none; signal stays on pushes
+        # (simultaneous frame) and adverts (keyed), which ARE attributable.
         await self._broadcast({"kind": "event", "pubkey": full, "event": event,
-                               "detail": f"confirmed by node · renews {when}",
-                               "snr": lh.get("snr"), "rssi": lh.get("rssi"),
-                               "route": lh.get("route"), "hops": lh.get("hops"),
-                               "hop_src": "push" if lh else None})
+                               "detail": f"confirmed by node · renews {when}"})
 
     async def _mark_reachable(self, rt: SensorRuntime, ok: bool):
         """Track reachability from mesh round-trips. Silence alone is normal in

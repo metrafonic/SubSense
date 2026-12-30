@@ -339,9 +339,12 @@ class MeshcoreClient:
                 log.debug("on_rx failed: %s", e)
 
     def last_hop_for_push(self, pubkey_pre: str, now: float) -> Optional[dict]:
-        """Most recent RX-log row within ~3 s of `now`, as the last-hop signal of
-        a push that just arrived (pushes themselves carry no signal). Heuristic:
-        encrypted payloads have no sender id, so this is the latest packet heard."""
+        """Most recent RX-log row within ~3 s of `now`, as the last-hop signal of a
+        frame that just arrived (encrypted payloads carry no sender id, so this is the
+        latest packet heard). Reliable only when called the instant the frame arrives —
+        its own RX row is then the newest — which is how pushes and the client's
+        subscribe/unsubscribe reply capture use it; a later caller can get another
+        node's packet instead."""
         for e in reversed(self._recent_rx):
             if abs(now - (e.get("at") or 0)) <= PUSH_CORR_WINDOW_S:
                 return {"rssi": e["rssi"], "snr": e["snr"], "route": e["route"],
