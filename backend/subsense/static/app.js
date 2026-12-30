@@ -34,6 +34,17 @@ const isApproxHop=h=>h&&h.src==='push';
 // The last-hop of any activity row — persisted (e.last_hop) or a live WS event whose
 // signal arrives flat (e.snr/e.rssi). hop_src marks exact (advert) vs approx (reply).
 const evHop=e=>e.last_hop||((e.snr!=null||e.rssi!=null)?{snr:e.snr,rssi:e.rssi,route:e.route,hops:e.hops,src:e.hop_src||'advert',at:e.at}:null);
+// The route/hops pill. hops shows on BOTH direct and flood (WI-1 — a flood push
+// that rode N repeaters reads "flood · Nh", not just "flood"). path_src marks
+// provenance: 'inferred' = cached contact path, no frame on this push (shown with
+// a ~ and a dashed/muted chip); 'observed' or null = read off the push's own frame.
+function pathChip(route, hops, path_src, tip){
+  if(!route) return '';
+  const est = path_src==='inferred';
+  const lbl = (route==='direct'?'direct':'flood') + (hops!=null?' · '+hops+'h':'');
+  const title = est ? 'Cached path — no frame correlated to this reading, so this is the last known route, not measured on this one.' : (tip||TIPS.path);
+  return `<span class="pchip ${route==='direct'?'dir':'fld'}${est?' est':''}" title="${esc(title)}">${esc(lbl)}${est?' ~':''}</span>`;
+}
 const fmtDbm=v=>(v<0?"\u2212":"")+Math.abs(Math.round(v))+" dBm";
 function hopChip(h){ if(!h||(h.rssi==null&&h.snr==null)) return '';
   const approx=isApproxHop(h);
@@ -281,7 +292,7 @@ function quietBlock(s, compact){
   return `<div class="quiet warn${compact?' compact':''}" title="${esc(q.note)}"><span class="q-dot"></span><span class="q-head">${esc(q.msg)}</span></div>`;
 }
 function locProv(s){
-  const path=s.route?`<span class="pchip ${s.route==='direct'?'dir':'fld'}" title="${esc(TIPS.path)}">${s.route==='direct'?'direct '+(s.hops!=null?s.hops:0)+'-hop':'flood'}</span>`:'';
+  const path=pathChip(s.route, s.hops, s.path_src, TIPS.path);
   return path;
 }
 const altChip=()=>`<span class="pchip warn" title="${esc(TIPS.alt)}">low-confidence</span>`;
@@ -345,7 +356,7 @@ function consoleNode(s){
   const metrics=rs.filter(r=>r!==loc&&r.value!=null);
   const paused=s.paused, unreach=!paused&&s.reachable===false;
   const dotc=paused?'off':(unreach?'warn':(s.subscribed?'ok':'warn'));
-  const path=s.route?`<span class="pchip ${s.route==='direct'?'dir':'fld'}">${s.route==='direct'?'direct'+(s.hops!=null?' · '+s.hops+'h':''):'flood'}</span>`:'';
+  const path=pathChip(s.route, s.hops, s.path_src);
   const lit=(Date.now()-(S.litAt[s.pubkey]||0))<1500?' lit':'';
   let body, side;
   if(loc){
@@ -381,9 +392,8 @@ function feedRow(e){
     const scope=e.scope!=null?e.scope:st.scope;
     const route=e.route!=null?e.route:(st.route||r0.route);
     const hops=e.hops!=null?e.hops:st.hops;
-    const pathTxt=route?(route==='direct'?('direct'+(hops!=null?` ${hops}h`:'')):'flood'):'';
     const lh=e.last_hop||(e.status&&e.status.last_hop)||null;   // signal rides on the row itself
-    const meta2=`${hopChip(lh)}${scope?`<span class="m-scope">${esc(scope)}</span>`:''}${pathTxt?`<span class="pchip ${route==='direct'?'dir':'fld'}">${esc(pathTxt)}</span>`:''}`;
+    const meta2=`${hopChip(lh)}${scope?`<span class="m-scope">${esc(scope)}</span>`:''}${pathChip(route, hops, e.path_src)}`;
     return `<div class="lr" ${rowAtt(e)}><span class="t">${t}</span><span class="pay"><b style="color:var(--text);font-weight:500">${esc(name)}</b> &nbsp;${esc(detail)}</span><span class="meta2">${meta2}</span><span class="ev ${r0.source==='poll'?'poll':'push'}"><span class="ar in">↓</span>${esc(evLabel(r0.source||'push'))}</span></div>`; }
   const inc=IN_EVENTS.has(e.event);
   const sig=rowCat(e)==="signal"?" sig":"";
@@ -454,7 +464,7 @@ function nodeRow(s){
   const metric=rs.find(r=>r!==loc&&r.value!=null);
   const paused=s.paused, unreach=!paused&&s.reachable===false;
   const dotc=paused?'off':(unreach?'warn':(s.subscribed?'ok':'warn'));
-  const path=s.route?`<span class="pchip ${s.route==='direct'?'dir':'fld'}">${s.route==='direct'?'direct':'flood'}</span>`:'';
+  const path=pathChip(s.route, s.hops, s.path_src);
   let sum;
   if(loc) sum=`<span class="mono">${(+loc.value.latitude).toFixed(4)}, ${(+loc.value.longitude).toFixed(4)}</span>`;
   else if(metric){ const t=S.types.find(x=>x.key===metric.type_key)||{}; sum=`<span class="mono">${esc(fmtVal(metric.value))}${t.unit?' '+esc(t.unit):''}</span> <span class="nr-k">${esc(readingLabel(metric.type_key))}</span>`; }
@@ -512,7 +522,7 @@ function eventLog(pubs, limit){
       // the row, so each activity carries its own measurement (no load-time match).
       const snr=m[3], rssi=m[4];
       const last_hop=(snr!=null||rssi!=null)?{snr,rssi,route:m[1],hops:m[2],src:m[5]||'push',at:g.at}:null;
-      const e={kind:'reading',pubkey:pub,at:g.at,readings:g.readings,scope:m[0],route:m[1],hops:m[2],last_hop};
+      const e={kind:'reading',pubkey:pub,at:g.at,readings:g.readings,scope:m[0],route:m[1],hops:m[2],path_src:m[6],last_hop};
       seen.add(keyOf(e)); out.push(e); });
     (h._events||[]).forEach(row=>{
       // row = [ts,event,detail,snr,rssi,route,hops,hop_src]: an over-the-air event
@@ -547,7 +557,7 @@ function vNodeDetail(v){
   const heard=s.last_heard?`<span class="prov ${s.last_source==='poll'?'poll':''}"><span class="pd"></span>${esc(s.last_source||'push')}</span><span class="sep">·</span>${ago(s.last_heard)} ago`:'waiting for a change';
   const state=paused?'paused':(unreach?'likely out of range':(s.subscribed?'subscribed · reachable':'connecting…'));
   const ident=`<div class="s-top"><div class="s-name"><span class="dot ${dotc}"></span>${esc(s.name||s.pubkey.slice(0,8))}</div></div>
-    <div class="s-meta"><span class="key">${esc(s.pubkey.slice(0,12))}</span><span class="role">${esc(s.role||'admin')}</span><span class="sep">·</span><span>${esc(state)}</span>${unreach?`<span class="oor">since ${ago(s.unreachable_since)} ago</span>`:''}<span class="sep">·</span>${heard}${s.route?`<span class="pchip ${s.route==='direct'?'dir':'fld'}" title="${esc(TIPS.path)}">${s.route==='direct'?'direct · '+(s.hops||0)+'-hop':'flood'}</span>`:''}${s.scope?`<span class="sep">·</span><span>${esc(s.scope)}</span>`:''}</div>${hopLine(s)}`;
+    <div class="s-meta"><span class="key">${esc(s.pubkey.slice(0,12))}</span><span class="role">${esc(s.role||'admin')}</span><span class="sep">·</span><span>${esc(state)}</span>${unreach?`<span class="oor">since ${ago(s.unreachable_since)} ago</span>`:''}<span class="sep">·</span>${heard}${pathChip(s.route, s.hops, s.path_src, TIPS.path)}${s.scope?`<span class="sep">·</span><span>${esc(s.scope)}</span>`:''}</div>${hopLine(s)}`;
   const LS=leaseStrip(s), LL=leaseOf(s);
   const lcap=LL?(LL.state==='lapsed'?`expired ${hhmm(LL.e)}`:`${LL.nr?`renews ${hhmm(LL.nr)} · `:''}expires ${hhmm(LL.e)}`):'';
   const lstate=LL?{live:'Live',renewing:'Renewing',risk:'Renewal at risk',lapsed:'Lapsed'}[LL.state]:'';
@@ -600,7 +610,7 @@ function sensorCard(s){
         <span class="track"><span class="knob"></span></span><span class="swlbl">${paused?'paused':(s.subscribed?'subscribed':'connecting…')}</span>
       </button>
     </div>
-    <div class="s-meta"><span class="key">${esc(s.pubkey.slice(0,12))}</span><span class="role">${esc(s.role||'admin')}</span>${s.scope?`<span class="sep">·</span><span>${esc(s.scope)}</span>`:''}${s.route?`<span class="pchip ${s.route==='direct'?'dir':'fld'}" title="${esc(TIPS.path)}">${s.route==='direct'?'direct · '+(s.hops||0)+'h':'flood'}</span>`:''}<span class="sep">·</span>${heard}${unreach?`<span class="sep">·</span><span class="oor">likely out of range · ${ago(s.unreachable_since)}</span>`:''}</div>
+    <div class="s-meta"><span class="key">${esc(s.pubkey.slice(0,12))}</span><span class="role">${esc(s.role||'admin')}</span>${s.scope?`<span class="sep">·</span><span>${esc(s.scope)}</span>`:''}${pathChip(s.route, s.hops, s.path_src, TIPS.path)}<span class="sep">·</span>${heard}${unreach?`<span class="sep">·</span><span class="oor">likely out of range · ${ago(s.unreachable_since)}</span>`:''}</div>
     ${leaseBar(s,false)}${quietBlock(s,false)}
     <div class="s-readout">
       ${loc?`<div class="coords">${(+loc.value.latitude).toFixed(4)}, ${(+loc.value.longitude).toFixed(4)}${loc.value.altitude!=null?`<span class="alt">alt ${(+loc.value.altitude).toFixed(0)} m</span>`:''}${watchedKeys.includes('location')?'<span class="trig">triggers push</span>':''}</div><div class="s-prov">${locProv(s)}${loc.value.altitude!=null?altChip():''}</div>`:''}

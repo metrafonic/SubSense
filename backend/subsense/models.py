@@ -150,6 +150,7 @@ class SensorStatus:
     snr: Optional[float] = None
     hops: Optional[int] = None
     route: Optional[str] = None
+    path_src: Optional[str] = None          # observed (this push's frame) | inferred (cached path)
     last_hop: Optional[dict] = None         # {rssi,snr,route,hops,at,src: advert|push}
     budget_used: int = 0                    # min_deltas bytes in use (of 14)
     last_readings: list = field(default_factory=list)   # decoded values for the UI

@@ -113,6 +113,7 @@ button{font-family:inherit}
 .pchip{font-family:var(--mono);font-size:11px;padding:2px 8px;border-radius:5px;white-space:nowrap}
 .pchip.dir{color:var(--accent);background:var(--accent-bg)}
 .pchip.fld{color:var(--amber);background:var(--amber-bg)}
+.pchip.est{opacity:.6;border:1px dashed currentColor;padding:1px 7px}  /* inferred path (cached, no frame on this reading) — the ~ + tooltip carry it */
 .prov{display:inline-flex;align-items:center;gap:6px;color:var(--ok)}
 .prov .pd{width:6px;height:6px;border-radius:50%;background:var(--ok)}
 .prov.poll{color:var(--amber)} .prov.poll .pd{background:var(--amber);border-radius:1px}

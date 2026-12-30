@@ -258,16 +258,25 @@ class BridgeManager:
                     self.ha.publish_value(full, r.type_key, r.value)
         pinfo = self.mesh.contact_path_now(full)
         rt.status.path_known = pinfo.get("path_known", False)
-        rt.status.hops = pinfo.get("hops")
-        rt.status.route = "direct" if rt.status.path_known else "flood"
         lh = self.mesh.last_hop_for_push(pub_pre, time.time())
         if lh:
             rt.status.last_hop = {**lh, "src": "push"}
-        # persist now that the per-push path context AND the correlated last-hop
-        # signal are known: snr/rssi ride with the reading row itself (one object),
-        # so the activity log reads signal off each row — no render-time stitching.
+        # WI-1: this push's path from its OWN frame (observed) when we correlated
+        # one — path_len is the real hop count, so a flood push reads "flood · N h"
+        # instead of unknown. Fall back to the cached contact path only when no
+        # frame correlated, and mark that as inferred (not a fact about this push).
+        if lh and lh.get("hops") is not None:
+            rt.status.route, rt.status.hops, path_src = lh["route"], lh["hops"], "observed"
+        else:
+            rt.status.route = "direct" if rt.status.path_known else "flood"
+            rt.status.hops = pinfo.get("hops")
+            path_src = "inferred"
+        rt.status.path_src = path_src
+        # persist now that the per-push path AND the correlated last-hop signal are
+        # known: both ride with the reading row itself (one object), so the activity
+        # log reads them off each row — no render-time stitching.
         self.history.record(full, readings, scope=rt.status.scope,
-                            route=rt.status.route, hops=rt.status.hops,
+                            route=rt.status.route, hops=rt.status.hops, path_src=path_src,
                             snr=(lh or {}).get("snr"), rssi=(lh or {}).get("rssi"),
                             hop_src="push" if lh else None)
         rt.status.last_readings = [
