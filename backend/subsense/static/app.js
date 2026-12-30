@@ -38,6 +38,15 @@ const evHop=e=>e.last_hop||((e.snr!=null||e.rssi!=null)?{snr:e.snr,rssi:e.rssi,r
 // that rode N repeaters reads "flood · Nh", not just "flood"). path_src marks
 // provenance: 'inferred' = cached contact path, no frame on this push (shown with
 // a ~ and a dashed/muted chip); 'observed' or null = read off the push's own frame.
+// The flood scope the NODE reports it uses (ground truth). WI-6: if a non-empty
+// region was configured and the node reports a different one, flag it — the node
+// floods with its own scope and the configured value is not taking effect on it.
+function scopeChip(s){
+  const cfg=(s.region||'').trim(), sc=s.scope;
+  if(sc && cfg && cfg!==sc)
+    return `<span class="sep">·</span><span class="pchip warn" title="${esc('Node reports it floods in scope "'+sc+'", but "'+cfg+'" was configured. The node uses its own scope — the configured value is not taking effect on it.')}">${esc(sc)} · set ${esc(cfg)}</span>`;
+  return sc?`<span class="sep">·</span><span>${esc(sc)}</span>`:'';
+}
 function pathChip(route, hops, path_src, tip){
   if(!route) return '';
   const est = path_src==='inferred';
@@ -557,7 +566,7 @@ function vNodeDetail(v){
   const heard=s.last_heard?`<span class="prov ${s.last_source==='poll'?'poll':''}"><span class="pd"></span>${esc(s.last_source||'push')}</span><span class="sep">·</span>${ago(s.last_heard)} ago`:'waiting for a change';
   const state=paused?'paused':(unreach?'not answering commands':(s.subscribed?(s.confirmed?'subscribed · reachable':'subscribed · awaiting first push'):'connecting…'));
   const ident=`<div class="s-top"><div class="s-name"><span class="dot ${dotc}"></span>${esc(s.name||s.pubkey.slice(0,8))}</div></div>
-    <div class="s-meta"><span class="key">${esc(s.pubkey.slice(0,12))}</span><span class="role">${esc(s.role||'admin')}</span><span class="sep">·</span><span>${esc(state)}</span>${unreach?`<span class="oor">since ${ago(s.unreachable_since)} ago</span>`:''}<span class="sep">·</span>${heard}${pathChip(s.route, s.hops, s.path_src, TIPS.path)}${s.scope?`<span class="sep">·</span><span>${esc(s.scope)}</span>`:''}</div>${hopLine(s)}`;
+    <div class="s-meta"><span class="key">${esc(s.pubkey.slice(0,12))}</span><span class="role">${esc(s.role||'admin')}</span><span class="sep">·</span><span>${esc(state)}</span>${unreach?`<span class="oor">since ${ago(s.unreachable_since)} ago</span>`:''}<span class="sep">·</span>${heard}${pathChip(s.route, s.hops, s.path_src, TIPS.path)}${scopeChip(s)}</div>${hopLine(s)}`;
   const LS=leaseStrip(s), LL=leaseOf(s);
   // WI-3: a lease we believe is active but that no push has confirmed reads "Assumed",
   // not "Live" — our bookkeeping is not the node's state until a push backs it up.
@@ -613,7 +622,7 @@ function sensorCard(s){
         <span class="track"><span class="knob"></span></span><span class="swlbl">${paused?'paused':(s.subscribed?'subscribed':'connecting…')}</span>
       </button>
     </div>
-    <div class="s-meta"><span class="key">${esc(s.pubkey.slice(0,12))}</span><span class="role">${esc(s.role||'admin')}</span>${s.scope?`<span class="sep">·</span><span>${esc(s.scope)}</span>`:''}${pathChip(s.route, s.hops, s.path_src, TIPS.path)}<span class="sep">·</span>${heard}${unreach?`<span class="sep">·</span><span class="oor">not answering commands · ${ago(s.unreachable_since)}</span>`:''}</div>
+    <div class="s-meta"><span class="key">${esc(s.pubkey.slice(0,12))}</span><span class="role">${esc(s.role||'admin')}</span>${scopeChip(s)}${pathChip(s.route, s.hops, s.path_src, TIPS.path)}<span class="sep">·</span>${heard}${unreach?`<span class="sep">·</span><span class="oor">not answering commands · ${ago(s.unreachable_since)}</span>`:''}</div>
     ${leaseBar(s,false)}${quietBlock(s,false)}
     <div class="s-readout">
       ${loc?`<div class="coords">${(+loc.value.latitude).toFixed(4)}, ${(+loc.value.longitude).toFixed(4)}${loc.value.altitude!=null?`<span class="alt">alt ${(+loc.value.altitude).toFixed(0)} m</span>`:''}${watchedKeys.includes('location')?'<span class="trig">triggers push</span>':''}</div><div class="s-prov">${locProv(s)}${loc.value.altitude!=null?altChip():''}</div>`:''}
