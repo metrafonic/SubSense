@@ -583,6 +583,7 @@ function vNodeDetail(v){
   const cfgline=s.duration_secs?`<div class="nd-cfg">renews every ${esc(fmtMin(s.duration_secs/60))}<span class="sep">·</span>${s.track_until?`tracking until ${esc(fmtUntil(s.track_until))}`:'tracking indefinitely'}</div>`:'';
   const sub=`<div class="nd-subhead">${subswHtml(s,false)}${capline}</div>${cfgline}
     ${quietBlock(s,false)}
+    ${(function(){const al=airtimeLoad(s);return al?`<div class="airt-load" title="Measured from the pushes actually received over a sliding window — not a guess about the node. Says only that the observed rate is high for the radio; a high-duty node may be fine.">${esc(al)}</div>`:'';})()}
     <div class="s-watchhead">Push trigger <span class="bz">${s.budget_used||0}/14 B</span></div>
     <div class="s-watches">${(s.watches||[]).map(w=>`<div class="watch"><span class="wn">${esc(readingLabel(w.type_key))}</span><span class="wt">${w.type_key==='location'?'moves ≥ '+esc(w.threshold):'Δ ≥ '+esc(w.threshold)}</span><span class="wto">→ ${esc(watchTarget(w.type_key))}</span></div>`).join("")||'<div class="empty plain">no watches</div>'}</div>
     <div class="s-foot">
@@ -855,13 +856,28 @@ function trigUsed(o){ return o.watches.reduce((a,w)=>{const t=S.types.find(x=>x.
 const LOCP=[10,25,50,100,200,500,1000], LOCCUST={};
 // WI-9: a DESIGN-TIME airtime estimate (fixed radio params, not a runtime guess).
 // A push at SF8 / BW 62.5 kHz / CR 4/8 costs a known airtime; the fastest speed a
-// move-threshold D can keep up with is v = D x duty / airtime. Duty is a node
-// setting we may not know here, so we show the firmware default (50%) and 10%.
+// move-threshold D can keep up with is v = D x duty / airtime. We assume a 10% duty
+// ceiling (the conservative EU operating limit) and report the speed in km/h.
+const DUTY_MAX=0.10;
 function pushAirtimeS(payloadB){ const SF=8,BW=62500,CR=4,Tsym=Math.pow(2,SF)/BW;
   const Tpre=(8+4.25)*Tsym, npay=8+Math.max(Math.ceil((8*payloadB-4*SF+28+16)/(4*SF))*(CR+4),0);
   return Tpre+npay*Tsym; }
-function airtimeHint(D){ if(!(D>0)) return ''; const A=pushAirtimeS(30), f=x=>x>=10?Math.round(x):x.toFixed(1);
-  return `≈ ${A.toFixed(2)} s airtime per push · keeps up to ~${f(D*0.5/A)} m/s (50% duty, firmware default) / ~${f(D*0.1/A)} m/s (10%) before the radio's airtime budget throttles`; }
+function airtimeHint(D){ if(!(D>0)) return ''; const A=pushAirtimeS(30);
+  const kmh=D*DUTY_MAX/A*3.6, f=x=>x>=10?Math.round(x):x.toFixed(1);
+  return `≈ ${A.toFixed(2)} s airtime per push · at 10% duty, keeps up to ~${f(kmh)} km/h before the airtime budget throttles`; }
+// WI-10: a MEASURED sliding-window load from the pushes we actually received (not a
+// guess about node state). Window W seconds; if the observed push airtime exceeds a
+// conservative 10% duty reference, report the measured fraction. Says nothing about
+// WHY — only that the rate we are seeing is high for the radio.
+const RATE_WIN_S=600, RATE_REF=0.10;
+function airtimeLoad(s){ const h=s&&S.history[s.pubkey]; if(!h) return null;
+  const now=Date.now()/1000, A=pushAirtimeS(30);
+  const ts=(h.location||[]).filter(r=>r[0]>=now-RATE_WIN_S&&(r[4]||'push')==='push').map(r=>r[0]);
+  if(ts.length<4) return null;
+  const span=Math.max(60, now-Math.min(...ts)), frac=ts.length*A/span;
+  if(frac<RATE_REF) return null;
+  return `pushing fast · measured ~${ts.length} pushes in ${Math.round(span/60)} min ≈ ${Math.round(frac*100)}% airtime — above ~10%, a low-duty radio would start throttling`;
+}
 const locLbl=m=>m>=1000?(m/1000)+' km':m+' m';
 const UNITS={temperature:'°C',voltage:'V',humidity:'%',pressure:'hPa'};
 function locCtl(K,i,w){ const th=+w.threshold, preset=LOCP.includes(th), cust=!!LOCCUST[K+i]||!preset;
