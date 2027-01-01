@@ -186,6 +186,7 @@ class BridgeManager:
         rt.status.name = sc.name or contact.get("adv_name", "")
         full_pub = contact.get("public_key", sc.pubkey)
         self.sensors[full_pub] = rt
+        rt.status.last_location = self.history.last_location(full_pub)   # seed Map position from history (no live push needed)
         keys = [w.type_key for w in sc.watches]
         rt.declared_keys = {k for k in keys if k != "location"}
 
@@ -246,6 +247,7 @@ class BridgeManager:
                         rt.status.gps_fix = True
                         rt.last_fix_at = time.time()
                 if lat is not None and lon is not None and not (lat == 0 and lon == 0):
+                    rt.status.last_location = {"lat": lat, "lon": lon, "ts": rt.status.last_heard}
                     acc = None   # the telemetry packet carries no accuracy/HDOP — don't publish a fake gps_accuracy circle
                     extra = {"source": r.source, "scope": rt.status.scope}
                     alt = r.value.get("altitude")

@@ -217,7 +217,7 @@ function renderApp(){
   $("#app").innerHTML = `<div class="app">
     <nav class="nav">
       <div class="brand">${SIG}SubSense</div>
-      ${[["console","Console"],["sensors","Nodes"],["connections","Settings"],["live","Live"]].map(([x,label])=>`<a class="tab ${(x===S.view||(x==='sensors'&&S.view==='node'))?'on':''}" data-v="${x}" href="#${x}">${label}</a>`).join("")}
+      ${[["console","Console"],["sensors","Nodes"],["map","Map"],["connections","Settings"],["live","Live"]].map(([x,label])=>`<a class="tab ${(x===S.view||(x==='sensors'&&S.view==='node'))?'on':''}" data-v="${x}" href="#${x}">${label}</a>`).join("")}
       <div class="foot">
         <div class="nl"><span class="dot ${c.connected?'ok':'off'}"></span>companion</div>
         <div class="nl"><span class="dot ${m.connected?'ok':'off'}"></span>mqtt</div>
@@ -230,7 +230,10 @@ function renderApp(){
   $("#app").querySelectorAll(".nav a").forEach(a=>a.onclick=()=>{ location.hash=a.dataset.v; });
   paint();
 }
-function paint(){ const v=$("#view"); if(!v) return; ({console:vConsole,sensors:vSensors,node:vNodeDetail,connections:vConnections,live:vLive}[S.view]||vConsole)(v); }
+function paint(){ const v=$("#view"); if(!v) return;
+  if(S.view!=="map") mapTeardown();       // free the WebGL map + its tile fetches when off the Map view
+  if(S.view!=="node") nodeMapTeardown();  // and the per-node mini-map when off a node page
+  ({console:vConsole,sensors:vSensors,node:vNodeDetail,connections:vConnections,live:vLive,map:vMap}[S.view]||vConsole)(v); }
 
 
 // ---------------- teaching layer: lease timeline, silence resolver, provenance ---------------- //
@@ -553,11 +556,12 @@ function fmtMin(m){ m=Math.round(m); return m>=120&&m%60===0?(m/60)+" h":m+" min
 function fmtUntil(ts){ const d=new Date(ts*1000), M=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]; return d.getDate()+" "+M[d.getMonth()]+" "+String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0"); }
 function vNodeDetail(v){
   const s=(S.status.sensors||[]).find(x=>samePub(x.pubkey,S.nodePub));
-  if(!s){ v.innerHTML=`<a class="back" href="#sensors">← Nodes</a><div class="empty">Node not found — it may have been removed.</div>`; return; }
+  if(!s){ nodeMapTeardown(); v.innerHTML=`<a class="back" href="#sensors">← Nodes</a><div class="empty">Node not found — it may have been removed.</div>`; return; }
   if(S._histNode!==s.pubkey){ S._histNode=s.pubkey; ensureHistory(s.pubkey,true); } else { ensureHistory(s.pubkey); }
   const evs=eventLog([s.pubkey], 20);
   const rs=S.readings[s.pubkey]||[];
   const loc=rs.find(r=>r.type_key==='location'&&r.value&&r.value.latitude!=null);
+  const pos=sensorPos(s);   // live reading or last-known history fix — gates the mini-map
   const metrics=rs.filter(r=>r!==loc&&r.value!=null);
   const paused=s.paused, unreach=!paused&&s.reachable===false;
   const dotc=paused?'off':(unreach?'warn':(s.subscribed?'ok':'warn'));
@@ -576,6 +580,7 @@ function vNodeDetail(v){
   const capline=lcap?`<div class="nd-lcap ${cls(LL.state)}"><b>${esc(lstate)}</b><span>${esc(lcap)}</span>${tip('A subscription is a lease: the node pushes only until it expires. The hatched band along the top edge is the renewal window where SubSense re-subscribes.')}</div>`:'';
   const readout=`<div class="s-readout nd-readout">
       ${loc?`<div class="coords">${(+loc.value.latitude).toFixed(4)}, ${(+loc.value.longitude).toFixed(4)}${loc.value.altitude!=null?`<span class="alt">alt ${(+loc.value.altitude).toFixed(0)} m</span>`:''}${watchedKeys.includes('location')?'<span class="trig">triggers push</span>':''} ${tip(TIPS.loc)}</div><div class="s-prov">${loc.value.altitude!=null?altChip():''}</div>`:''}
+      ${pos?'<div id="nodemap-slot" class="nodemap"></div>':''}
       ${metrics.length?`<div class="metrics">${metrics.map(r=>{const t=S.types.find(x=>x.key===r.type_key)||{};const trg=watchedKeys.includes(r.type_key)?' <span class="trig">triggers push</span>':'';return `<span>${esc(r.type_key)} <b>${esc(fmtVal(r.value))}${t.unit?' '+esc(t.unit):''}</b>${trg}</span>`;}).join('')}</div>`:''}
       ${rs.length&&rideAlong.length?`<div class="s-ride">${rideAlong.join(' &amp; ')} carry no trigger of their own — they refresh with the last push or poll.</div>`:''}
       ${!rs.length?"<div class=\"s-nodata\">No reading yet — it arrives when a watched value crosses its threshold, or when you request one.</div>":''}
@@ -583,6 +588,7 @@ function vNodeDetail(v){
   const cfgline=s.duration_secs?`<div class="nd-cfg">renews every ${esc(fmtMin(s.duration_secs/60))}<span class="sep">·</span>${s.track_until?`tracking until ${esc(fmtUntil(s.track_until))}`:'tracking indefinitely'}</div>`:'';
   const sub=`<div class="nd-subhead">${subswHtml(s,false)}${capline}</div>${cfgline}
     ${quietBlock(s,false)}
+    ${airtimeMeter(s)}
     ${(function(){const al=airtimeLoad(s);return al?`<div class="airt-load" title="Measured from the pushes actually received over a sliding window — not a guess about the node. Says only that the observed rate is high for the radio; a high-duty node may be fine.">${esc(al)}</div>`:'';})()}
     <div class="s-watchhead">Push trigger <span class="bz">${s.budget_used||0}/14 B</span></div>
     <div class="s-watches">${(s.watches||[]).map(w=>`<div class="watch"><span class="wn">${esc(readingLabel(w.type_key))}</span><span class="wt">${w.type_key==='location'?'moves ≥ '+esc(w.threshold):'Δ ≥ '+esc(w.threshold)}</span><span class="wto">→ ${esc(watchTarget(w.type_key))}</span></div>`).join("")||'<div class="empty plain">no watches</div>'}</div>
@@ -605,6 +611,7 @@ function vNodeDetail(v){
    ${ndSec('Readout', readout)}
    ${ndSec('Trends <span class="bz">last 7 days</span>', trendsSection(s.pubkey))}
    ${ndSec(`Events <span class="bz">${evs.length}</span>`, evs.length?`<div class="log feed">${evs.map(feedRow).join("")}</div>`:'<div class="empty">No events yet — they appear here as the node pushes, or when you request a reading.</div>', '<a href="#live">Open live</a>')}`;
+  if(pos) mountNodeMap(s.pubkey); else nodeMapTeardown();
 }
 function watchTarget(k){ const t=S.types.find(x=>x.key===k); return t?(t.platform==='device_tracker'?'device_tracker':t.platform+(t.unit?' · '+t.unit:'')):k; }
 function sensorCard(s){
@@ -653,6 +660,167 @@ function sensorCard(s){
 
 // ---------------- live ---------------- //
 function rowAtt(e){ return e._id==null?'':`role="button" tabindex="0" onclick="showEvent('${e._id}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();showEvent('${e._id}')}"`; }
+
+// ================= Map view — MapLibre GL, themed vector basemap ================= //
+// The map is a persistent WebGL instance that must outlive the periodic paint() and the
+// WS-driven re-renders (which do NOT rebuild #view). It is rebuilt only when #view is torn
+// down (theme toggle / nav) or the theme changes; mapTeardown() frees it when the user
+// leaves the Map view. Markers, track and liveness colours are ours — only the basemap
+// tiles load from the configured provider. The library is loaded lazily on first open.
+const MAPLIBRE_JS="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js";
+const MAPLIBRE_CSS="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css";
+const MAP_STYLE_FALLBACK={light:"https://basemaps.cartocdn.com/gl/positron-gl-style/style.json",
+                         dark:"https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json"};
+let MAP=null, MARKERS={}, MAP_THEME=null, _mlibP=null;
+function mapStyleUrl(){ const d=S.defaults||{}, t=curTheme();
+  return (t==="light"?d.map_style_light:d.map_style_dark) || MAP_STYLE_FALLBACK[t]; }
+function loadMapLibre(){ if(window.maplibregl) return Promise.resolve();
+  if(_mlibP) return _mlibP;
+  _mlibP=new Promise((res,rej)=>{
+    const css=document.createElement("link"); css.rel="stylesheet"; css.href=MAPLIBRE_CSS; document.head.appendChild(css);
+    const s=document.createElement("script"); s.src=MAPLIBRE_JS; s.async=true;
+    s.onload=()=>res(); s.onerror=()=>{ _mlibP=null; rej(new Error("map library failed to load")); };
+    document.head.appendChild(s); });
+  return _mlibP; }
+function mapTeardown(){ if(MAP){ try{MAP.remove();}catch(_){} } MAP=null; MARKERS={}; MAP_THEME=null; }
+// A node's position: the live location reading if we have one, else the last fix in
+// its loaded history (marked stale — "last seen", never shown as live). Push-first honest:
+// a quiet tracker still shows where it was, clearly aged.
+function sensorPos(s){
+  const rs=S.readings[s.pubkey]||s.last_readings||[];
+  const live=rs.find(r=>r.type_key==="location"&&r.value&&r.value.latitude!=null&&r.value.longitude!=null);
+  if(live){ const lat=+live.value.latitude, lon=+live.value.longitude;
+    if(isFinite(lat)&&isFinite(lon)&&!(lat===0&&lon===0)) return {lat,lon,ts:live.at||s.last_heard,stale:false}; }
+  const ll=s.last_location;   // {lat,lon,ts} from status — seeded from history, no per-node fetch
+  if(ll&&ll.lat!=null&&ll.lon!=null){ const lat=+ll.lat, lon=+ll.lon;
+    if(isFinite(lat)&&isFinite(lon)&&!(lat===0&&lon===0)) return {lat,lon,ts:ll.ts,stale:true}; }
+  const rows=(S.history[s.pubkey]||{}).location||[];   // tertiary: already-loaded history (node page)
+  for(let i=rows.length-1;i>=0;i--){ const lat=+rows[i][1], lon=+rows[i][2];   // [ts,lat,lon,alt,source]
+    if(isFinite(lat)&&isFinite(lon)&&!(lat===0&&lon===0)) return {lat,lon,ts:rows[i][0],stale:true}; }
+  return null; }
+function gpsNodes(){ const out=[]; ((S.status&&S.status.sensors)||[]).forEach(s=>{
+    const p=sensorPos(s); if(!p) return;
+    out.push({pub:s.pubkey, s, lat:p.lat, lon:p.lon, ts:p.ts, stale:p.stale, name:s.name||s.pubkey.slice(0,8)}); });
+  return out; }
+function nodeState(s){ const paused=s.paused, unreach=!paused&&s.reachable===false;
+  return paused?"off":(unreach?"warn":(s.subscribed?"ok":"warn")); }
+function markerEl(g, bare){ const el=document.createElement("div");
+  el.className="mapmk "+nodeState(g.s)+(g.stale?" stale":"");
+  const age=g.ts?ago(g.ts)+" ago":"";
+  el.title=g.stale?`${g.name} — last seen ${age}`
+    :`${g.name} — ${g.s.last_heard?(g.s.last_source||"push")+" "+age:"no reading yet"}`;
+  if(!bare) el.innerHTML=`<span class="mk-nm">${esc(g.name)}</span>`;   // named chip on the global map; bare dot on the node's own map
+  el.onclick=()=>{ location.hash="node/"+encodeURIComponent(g.pub); };
+  return el; }
+function vMap(v){
+  const haveWrap=!!v.querySelector("#mapwrap"), themeChanged=MAP_THEME&&MAP_THEME!==curTheme();
+  if(!haveWrap || themeChanged){
+    mapTeardown();
+    v.innerHTML=`<div class="mapview">
+      <div class="vhead"><h2>Map</h2><span class="vsub">GPS nodes at their latest position · click a marker to open the node</span></div>
+      <div id="mapwrap"><div id="map"></div>
+        <div class="maplegend"><span class="lg"><i class="d ok"></i>live</span><span class="lg"><i class="d warn"></i>awaiting / unreachable</span><span class="lg"><i class="d off"></i>paused</span></div>
+        <div id="mapmsg" class="mapmsg hide"></div>
+      </div>
+      <div class="mapfoot">Basemap tiles load from the provider set in <a href="#connections">Settings</a> — everything else stays local.</div>
+    </div>`;
+  }
+  // quiet nodes place from status.last_location (seeded from history backend-side) — no per-node history fetch here
+  const gps=gpsNodes();
+  loadMapLibre().then(()=>{ ensureMap(); updateMapData(gps); })
+    .catch(e=>mapMsg("Couldn’t load the map library (offline?). "+esc(e.message)));
+}
+function mapMsg(html){ const m=$("#mapmsg"); if(!m) return; if(html){ m.innerHTML=html; m.classList.remove("hide"); } else m.classList.add("hide"); }
+function ensureMap(){ const el=$("#map"); if(!el||!window.maplibregl) return;
+  if(MAP && MAP.getContainer()===el) return;
+  mapTeardown();
+  MAP_THEME=curTheme();
+  MAP=new maplibregl.Map({container:el, style:mapStyleUrl(), attributionControl:true, dragRotate:false, pitchWithRotate:false});
+  MAP.addControl(new maplibregl.NavigationControl({showCompass:false}), "top-right");
+  MAP._fitted=false;
+  MAP.on("load", ()=>updateMapData(gpsNodes()));
+  MAP.on("error", ()=>{});   // a bad tile/style URL shouldn't spam the console; markers still show
+}
+function updateMapData(gps){ if(!MAP) return; gps=gps||gpsNodes();
+  mapMsg(gps.length?"":"No GPS nodes yet — a node appears here once it pushes a location fix.");
+  const seen={};
+  gps.forEach(g=>{ seen[g.pub]=1; let m=MARKERS[g.pub];
+    if(!m){ m=new maplibregl.Marker({element:markerEl(g)}).setLngLat([g.lon,g.lat]).addTo(MAP); MARKERS[g.pub]=m; }
+    else { m.setLngLat([g.lon,g.lat]); const ne=markerEl(g); const old=m.getElement(); old.className=ne.className; old.title=ne.title; } });
+  Object.keys(MARKERS).forEach(p=>{ if(!seen[p]){ MARKERS[p].remove(); delete MARKERS[p]; } });
+  if(!MAP._fitted && gps.length){ fitMap(gps); MAP._fitted=true; }
+}
+function fitMap(gps){ if(!MAP) return;
+  if(gps.length===1){ MAP.jumpTo({center:[gps[0].lon,gps[0].lat], zoom:13}); return; }
+  const b=new maplibregl.LngLatBounds(); gps.forEach(g=>b.extend([g.lon,g.lat]));
+  MAP.fitBounds(b,{padding:70, maxZoom:15, duration:0}); }
+
+// ----- Per-node mini-map + track (node-detail page). A SEPARATE persistent map from the
+// global one; vNodeDetail replaces #view wholesale on every paint, so the map element is kept
+// in a JS var and re-attached (not rebuilt) to the fresh slot, preserving the WebGL context,
+// the user's pan/zoom, and avoiding a tile re-fetch every 30 s. -----
+let NODEMAP=null, NODEMAP_EL=null, NODEMAP_PUB=null, NODEMAP_THEME=null, NODEMARK=null;
+function cssVar(n){ return getComputedStyle(document.documentElement).getPropertyValue(n).trim(); }
+function nodeMapTeardown(){ if(NODEMAP){ try{NODEMAP.remove();}catch(_){} } NODEMAP=null; NODEMAP_EL=null; NODEMAP_PUB=null; NODEMAP_THEME=null; NODEMARK=null; }
+const TRACK_WIN_S=24*3600, TRACK_MAX=400, TRACK_MIN_M=8;   // drawn track: last 24 h, ≤400 pts, drop <8 m jitter
+function metresBetween(aLat,aLon,bLat,bLon){ const R=6371000, d=Math.PI/180;
+  const s=Math.sin((bLat-aLat)*d/2)**2 + Math.cos(aLat*d)*Math.cos(bLat*d)*Math.sin((bLon-aLon)*d/2)**2;
+  return 2*R*Math.asin(Math.min(1,Math.sqrt(s))); }
+function nodeTrack(pub){ const h=S.history[pub], rows=(h&&h.location)||[];   // [ts,lat,lon,alt,source] → [lon,lat]
+  const cutoff=Date.now()/1000 - TRACK_WIN_S;
+  let pts=[];
+  for(const r of rows){ if(r[0]<cutoff) continue;
+    const lat=+r[1], lon=+r[2];
+    if(!isFinite(lat)||!isFinite(lon)||(lat===0&&lon===0)) continue;
+    if(pts.length){ const p=pts[pts.length-1]; if(metresBetween(p[1],p[0],lat,lon)<TRACK_MIN_M) continue; }   // skip GPS jitter
+    pts.push([lon,lat]); }
+  if(pts.length>TRACK_MAX){ const stride=Math.ceil(pts.length/TRACK_MAX), out=[];   // decimate, keep the last fix
+    for(let i=0;i<pts.length;i+=stride) out.push(pts[i]);
+    if(out[out.length-1]!==pts[pts.length-1]) out.push(pts[pts.length-1]);
+    pts=out; }
+  return pts; }
+function mountNodeMap(pub){
+  const slot=$("#nodemap-slot"); if(!slot) return;
+  loadMapLibre().then(()=>{
+    const slot2=$("#nodemap-slot"); if(!slot2) return;               // view changed while loading
+    const g=gpsNodes().find(x=>x.pub===pub); if(!g){ nodeMapTeardown(); return; }
+    const theme=curTheme();
+    if(NODEMAP && (NODEMAP_PUB!==pub || NODEMAP_THEME!==theme)) nodeMapTeardown();
+    if(!NODEMAP){
+      NODEMAP_EL=document.createElement("div"); NODEMAP_EL.className="nodemap-canvas";
+      slot2.appendChild(NODEMAP_EL); NODEMAP_PUB=pub; NODEMAP_THEME=theme;
+      NODEMAP=new maplibregl.Map({container:NODEMAP_EL, style:mapStyleUrl(), attributionControl:true, dragRotate:false, pitchWithRotate:false, scrollZoom:false});
+      NODEMAP.addControl(new maplibregl.NavigationControl({showCompass:false}), "top-right");
+      NODEMAP._fit=0;
+      NODEMAP.on("load", ()=>updateNodeMap(pub));
+      NODEMAP.on("error", ()=>{});
+    } else if(NODEMAP_EL.parentNode!==slot2){
+      slot2.appendChild(NODEMAP_EL); NODEMAP.resize();   // re-attach the surviving map to the rebuilt slot
+    }
+    if(NODEMAP.isStyleLoaded()) updateNodeMap(pub);
+  }).catch(()=>{ const s=$("#nodemap-slot"); if(s&&!s.querySelector(".nodemap-canvas")) s.innerHTML='<div class="nodemap-msg">Map unavailable offline.</div>'; });
+}
+function updateNodeMap(pub){ if(!NODEMAP) return;
+  const g=gpsNodes().find(x=>x.pub===pub); if(!g) return;
+  if(!NODEMARK){ NODEMARK=new maplibregl.Marker({element:markerEl(g,true)}).setLngLat([g.lon,g.lat]).addTo(NODEMAP); }
+  else { NODEMARK.setLngLat([g.lon,g.lat]); const ne=markerEl(g,true), old=NODEMARK.getElement(); old.className=ne.className; old.title=ne.title; }
+  const track=nodeTrack(pub); setNodeTrack(track);
+  if(!NODEMAP._fit){ fitNode(g,track); NODEMAP._fit=(track.length>1?2:1); }
+  else if(NODEMAP._fit===1 && track.length>1){ fitNode(g,track); NODEMAP._fit=2; }   // re-fit once history arrives
+}
+function setNodeTrack(pts){ if(!NODEMAP) return;
+  if(!NODEMAP.isStyleLoaded()){ NODEMAP.once("idle", ()=>setNodeTrack(pts)); return; }
+  const data={type:"Feature",geometry:{type:"LineString",coordinates:pts.length>1?pts:[]}};
+  const src=NODEMAP.getSource("track");
+  if(src){ src.setData(data); return; }
+  NODEMAP.addSource("track",{type:"geojson",data});
+  NODEMAP.addLayer({id:"track-line",type:"line",source:"track",
+    layout:{"line-cap":"round","line-join":"round"},
+    paint:{"line-color":cssVar("--accent")||"#4788e6","line-width":2.5,"line-opacity":.85}}); }
+function fitNode(g,track){ if(!NODEMAP) return;
+  if(track&&track.length>1){ const b=new maplibregl.LngLatBounds(); track.forEach(p=>b.extend(p)); b.extend([g.lon,g.lat]); NODEMAP.fitBounds(b,{padding:{top:40,right:54,bottom:34,left:34},maxZoom:16,duration:0}); }
+  else NODEMAP.jumpTo({center:[g.lon,g.lat],zoom:14}); }
+
 function vLive(v){
   let evs=eventLog((S.status.sensors||[]).map(s=>s.pubkey), 150).filter(e=>LOGCATS[rowCat(e)]);
   if(LOGCATS.signal) evs=evs.concat(S.rx).sort((x,y)=>(y.at||0)-(x.at||0)).slice(0,200);
@@ -841,12 +1009,20 @@ function sfHtml(k){ const o=SF(k), m=sfErrText(o), isDef=k==="DEF", K=cls(k), v=
 let DEF = { region:'', leaseMin:60, win:'indef', customH:'', leaseTouched:false, fresh:false, err:'' };
 function renderDefCard(){ const el=$("#defcard"); if(!el) return;
   if(!DEF.init){ DEF.init=true; sfInit(DEF,null); }
+  const d=S.defaults||{};
   el.innerHTML=`<h2>Tracking defaults</h2><div class="cdesc">Pre-fill the region, tracking window and lease whenever you add or turn on a node.</div>
    ${sfHtml('DEF')}
+   <h2 style="margin-top:22px">Map basemap</h2><div class="cdesc">MapLibre GL style URLs for the <a href="#map">Map</a> view. Defaults to Carto (no API key, dark + light); point these at your own provider to change it. Tiles load from the provider you set.</div>
+   <div class="mapstyle">
+     <label>Light theme<input id="map_l" type="url" inputmode="url" placeholder="${esc(MAP_STYLE_FALLBACK.light)}" value="${esc(d.map_style_light||'')}"></label>
+     <label>Dark theme<input id="map_d" type="url" inputmode="url" placeholder="${esc(MAP_STYLE_FALLBACK.dark)}" value="${esc(d.map_style_dark||'')}"></label>
+   </div>
    <div class="testline"><button type="button" class="btn primary" id="sf_ok" ${sfVals(DEF).err?'disabled':''} onclick="saveDefaults(this)">Save defaults</button><span class="status" id="def_status"></span></div>`; }
 async function saveDefaults(btn){ const v=sfVals(DEF); if(v.err) return; const done=busy(btn,"Saving…"); const st=$("#def_status");
-  try{ S.defaults=await PUT("/settings",{default_region:v.region,default_duration_secs:v.duration_secs,default_track_window_hours:v.hours});
-    if(st){ st.textContent=""; } toast("Tracking defaults saved","ok"); }
+  const body={default_region:v.region,default_duration_secs:v.duration_secs,default_track_window_hours:v.hours};
+  const ml=$("#map_l"), md=$("#map_d"); if(ml) body.map_style_light=ml.value.trim(); if(md) body.map_style_dark=md.value.trim();
+  try{ S.defaults=await PUT("/settings",body);
+    if(st){ st.textContent=""; } toast("Defaults saved","ok"); }
   catch(e){ if(e.message!=="auth"){ const m=$("#sf_err"); if(m){ m.textContent=e.message; m.classList.remove("hide"); } toast("Save failed: "+e.message,"err"); } }
   finally{ done(); } }
 
@@ -869,14 +1045,30 @@ function airtimeHint(D){ if(!(D>0)) return ''; const A=pushAirtimeS(30);
 // guess about node state). Window W seconds; if the observed push airtime exceeds a
 // conservative 10% duty reference, report the measured fraction. Says nothing about
 // WHY — only that the rate we are seeing is high for the radio.
-const RATE_WIN_S=600, RATE_REF=0.10;
-function airtimeLoad(s){ const h=s&&S.history[s.pubkey]; if(!h) return null;
+const RATE_WIN_S=600, RATE_REF=0.10, RATE_SCALE=0.15; // bar spans 0→15% airtime; 10% ceiling at 2/3
+// Measured push load over the window: airtime of the location pushes we actually received.
+// Null until ≥4 pushes make a rate mean anything. Never a guess about node state.
+function airtimeFrac(s){ const h=s&&S.history[s.pubkey]; if(!h) return null;
   const now=Date.now()/1000, A=pushAirtimeS(30);
   const ts=(h.location||[]).filter(r=>r[0]>=now-RATE_WIN_S&&(r[4]||'push')==='push').map(r=>r[0]);
   if(ts.length<4) return null;
-  const span=Math.max(60, now-Math.min(...ts)), frac=ts.length*A/span;
-  if(frac<RATE_REF) return null;
-  return `Pushing fast — ~${ts.length} pushes in the last ${Math.round(span/60)} min (≈${Math.round(frac*100)}% airtime). That's above a 10% radio budget, so on a low-duty node some pushes may be delayed — a wider trigger distance would ease it.`;
+  const span=Math.max(60, now-Math.min(...ts));
+  return {n:ts.length, min:Math.round(span/60), frac:ts.length*A/span}; }
+const airPct=x=>x>=10?Math.round(x)+'%':x.toFixed(1)+'%';
+function airtimeLoad(s){ const m=airtimeFrac(s); if(!m||m.frac<RATE_REF) return null;
+  return `Pushing fast — ~${m.n} pushes in the last ${m.min} min (≈${Math.round(m.frac*100)}% airtime). That's above a 10% radio budget, so on a low-duty node some pushes may be delayed — a wider trigger distance would ease it.`;
+}
+// A minimal always-on meter of that same fraction against the 10% duty reference. Muted
+// until it nears the ceiling, so a quiet node draws no eye; the over-budget sentence
+// (airtimeLoad) still renders below it when the rate is high.
+function airtimeMeter(s){ const m=airtimeFrac(s); if(!m) return '';
+  const ofB=m.frac/RATE_REF, over=ofB>=1, warn=ofB>=0.7&&!over;
+  const w=Math.min(m.frac/RATE_SCALE,1)*100;
+  return `<div class="airt-meter ${over?'over':warn?'warn':''}" title="Measured from the ~${m.n} pushes actually received in the last ${m.min} min — not a guess about the node. The bar fills toward a 10% duty-cycle reference (the conservative EU limit); a high-duty node has more headroom.">`
+    +`<span class="am-l">Push airtime</span>`
+    +`<span class="am-track"><span class="am-over"></span><span class="am-fill" style="width:${w.toFixed(1)}%"></span><span class="am-ceil"></span></span>`
+    +`<span class="am-v"><b>${airPct(m.frac*100)}</b> ${over?'of 10% · over':'of 10% duty'}</span>`
+    +`</div>`;
 }
 const locLbl=m=>m>=1000?(m/1000)+' km':m+' m';
 const UNITS={temperature:'°C',voltage:'V',humidity:'%',pressure:'hPa'};

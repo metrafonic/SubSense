@@ -133,6 +133,8 @@ class DefaultsBody(BaseModel):
     default_region: str = ""
     default_duration_secs: int = 3600
     default_track_window_hours: Optional[float] = None
+    map_style_light: Optional[str] = None   # None = leave unchanged; "" = no basemap
+    map_style_dark: Optional[str] = None
 
 
 @app.get("/api/settings", dependencies=[Depends(require_auth)])
@@ -140,7 +142,9 @@ def get_settings():
     c = manager.cfg
     return {"default_region": c.default_region,
             "default_duration_secs": c.default_duration_secs,
-            "default_track_window_hours": c.default_track_window_hours}
+            "default_track_window_hours": c.default_track_window_hours,
+            "map_style_light": c.map_style_light,
+            "map_style_dark": c.map_style_dark}
 
 
 @app.put("/api/settings", dependencies=[Depends(require_auth)])
@@ -149,9 +153,16 @@ def put_settings(body: DefaultsBody):
         raise HTTPException(400, f"default lease must be {MIN_DURATION_SECS} s–{MAX_DURATION_SECS} s (10 min–18.2 h)")
     if body.default_track_window_hours is not None and body.default_track_window_hours <= 0:
         raise HTTPException(400, "default tracking window must be positive hours, or null for indefinite")
+    for url in (body.map_style_light, body.map_style_dark):
+        if url and not (url.startswith("http://") or url.startswith("https://")):
+            raise HTTPException(400, "map style must be an http(s) URL, or empty for no basemap")
     manager.cfg.default_region = body.default_region.strip()
     manager.cfg.default_duration_secs = body.default_duration_secs
     manager.cfg.default_track_window_hours = body.default_track_window_hours
+    if body.map_style_light is not None:
+        manager.cfg.map_style_light = body.map_style_light.strip()
+    if body.map_style_dark is not None:
+        manager.cfg.map_style_dark = body.map_style_dark.strip()
     cfgmod.save_config(manager.cfg)
     return {"ok": True}
 

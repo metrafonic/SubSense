@@ -144,6 +144,19 @@ class History:
                               for ts, ev, dt, snr, rssi, route, hops, hs in evrows][-limit:]
         return out
 
+    def last_location(self, pubkey: str) -> dict | None:
+        """The most recent non-null, non-(0,0) GPS fix for a node, or None. Used to
+        seed SensorStatus.last_location so the Map can place a quiet node without
+        fetching its whole history. Prefix match (short UI key finds the full key)."""
+        if not pubkey:
+            return None
+        with self._lock:
+            row = self.db.execute(
+                "SELECT ts,lat,lon FROM readings WHERE pubkey LIKE ? AND type_key='location' "
+                "AND lat IS NOT NULL AND lon IS NOT NULL AND NOT (lat=0 AND lon=0) "
+                "ORDER BY ts DESC LIMIT 1", (pubkey.lower() + "%",)).fetchone()
+        return {"ts": row[0], "lat": row[1], "lon": row[2]} if row else None
+
     def prune(self) -> None:
         cutoff = time.time() - RETAIN_SECS
         with self._lock:

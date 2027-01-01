@@ -19,6 +19,12 @@ Provenance = Literal["push", "poll", "path", "advert"]
 MAX_DURATION_SECS = 65535 # firmware timeout_secs is 2 bytes (~18.2 h)
 MIN_DURATION_SECS = 600   # shortest subscription lease we will request (doc §3/§6)
 
+# Map view basemap: MapLibre GL style URLs, per theme. Default to Carto's free,
+# no-API-key vector styles (neutral grayscale, matches the app theme). User-
+# overridable in Settings; "" = no basemap (markers on a plain background).
+CARTO_LIGHT = "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json"
+CARTO_DARK = "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json"
+
 
 # ----------------------------- config ------------------------------------- #
 @dataclass
@@ -81,6 +87,8 @@ class AppConfig:
     default_region: str = ""                             # pre-fill for new subscriptions
     default_duration_secs: int = 3600                    # default lease length
     default_track_window_hours: Optional[float] = None   # default tracking window (None = indefinite)
+    map_style_light: str = CARTO_LIGHT                   # Map view basemap (light theme), MapLibre style URL
+    map_style_dark: str = CARTO_DARK                     # Map view basemap (dark theme)
     version: int = 1
 
     def to_dict(self) -> dict:
@@ -100,6 +108,8 @@ class AppConfig:
                    default_region=d.get("default_region", ""),
                    default_duration_secs=d.get("default_duration_secs", 3600),
                    default_track_window_hours=d.get("default_track_window_hours"),
+                   map_style_light=d.get("map_style_light", CARTO_LIGHT),
+                   map_style_dark=d.get("map_style_dark", CARTO_DARK),
                    version=d.get("version", 1))
 
 
@@ -156,3 +166,4 @@ class SensorStatus:
     last_hop: Optional[dict] = None         # {rssi,snr,route,hops,at,src: advert|push}
     budget_used: int = 0                    # min_deltas bytes in use (of 14)
     last_readings: list = field(default_factory=list)   # decoded values for the UI
+    last_location: Optional[dict] = None    # {lat,lon,ts} last known fix (live or seeded from history) — powers the Map view without per-node history fetches
